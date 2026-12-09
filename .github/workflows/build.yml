@@ -13,10 +13,12 @@ jobs:
       - name: Install build dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git ca-certificates build-essential linux-headers-amd64 kmod
+          apt-get install -y --no-install-recommends git ca-certificates build-essential linux-headers-amd64 kmod python3
       - uses: actions/checkout@v4
       - name: Check shell syntax (no execution)
         run: bash -n scripts/update.sh && bash -n tests/watchdog-v031.sh && bash -n tests/watchdog-v032.sh
+      - name: Check observation tool
+        run: python3 -m unittest discover -s tests -p 'test_observe.py'
       - name: Build module (no loading)
         shell: bash
         run: |
