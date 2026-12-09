@@ -16,7 +16,7 @@ jobs:
           apt-get install -y --no-install-recommends git ca-certificates build-essential linux-headers-amd64 kmod
       - uses: actions/checkout@v4
       - name: Check shell syntax (no execution)
-        run: bash -n scripts/update.sh && bash -n tests/watchdog-v031.sh
+        run: bash -n scripts/update.sh && bash -n tests/watchdog-v031.sh && bash -n tests/watchdog-v032.sh
       - name: Build module (no loading)
         shell: bash
         run: |
