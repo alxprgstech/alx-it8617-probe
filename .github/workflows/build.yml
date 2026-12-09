@@ -1,0 +1,26 @@
+name: Kernel module build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  debian13:
+    runs-on: ubuntu-latest
+    container: debian:13
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates build-essential linux-headers-amd64 kmod
+      - uses: actions/checkout@v4
+      - name: Build module (no loading)
+        shell: bash
+        run: |
+          set -euo pipefail
+          KDIR="$(find /usr/src -maxdepth 1 -type d -name 'linux-headers-*-amd64' | sort -V | tail -n 1)"
+          test -n "$KDIR"
+          make KDIR="$KDIR" W=1
+          modinfo ./alx_it8617_probe.ko
+          test -s alx_it8617_probe.ko
