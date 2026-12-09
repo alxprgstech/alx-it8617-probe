@@ -22,22 +22,61 @@ static u8 read_reg(u8 reg)
     return inb(DAT);
 }
 
+
 static ssize_t snapshot_show(struct kobject *kobj,
                              struct kobj_attribute *attr, char *buf)
 {
-    u8 lo2, hi2, lo3, hi3;
+    static const u8 fan_lo[] = { 0x0d, 0x0e, 0x0f };
+    static const u8 fan_hi[] = { 0x18, 0x19, 0x1a };
+    static const u8 control_regs[] = {
+        0x0c, 0x13, 0x14,
+        0x15, 0x16, 0x17,
+        0x63, 0x6b, 0x73
+    };
+
+    u8 lo[ARRAY_SIZE(fan_lo)];
+    u8 hi[ARRAY_SIZE(fan_hi)];
+    u8 raw[ARRAY_SIZE(control_regs)];
+    ssize_t pos = 0;
+    unsigned int i;
+
     mutex_lock(&probe_lock);
-    lo2 = read_reg(0x0e);
-    hi2 = read_reg(0x19);
-    lo3 = read_reg(0x0f);
-    hi3 = read_reg(0x1a);
+
+    for (i = 0; i < ARRAY_SIZE(fan_lo); i++) {
+        lo[i] = read_reg(fan_lo[i]);
+        hi[i] = read_reg(fan_hi[i]);
+    }
+
+    for (i = 0; i < ARRAY_SIZE(control_regs); i++)
+        raw[i] = read_reg(control_regs[i]);
+
     mutex_unlock(&probe_lock);
-    return sysfs_emit(buf,
-        "reg_0e=0x%02x reg_19=0x%02x candidate_fan2_count=%u\n"
-        "reg_0f=0x%02x reg_1a=0x%02x candidate_fan3_count=%u\n",
-        lo2, hi2, (unsigned int)(lo2 | (hi2 << 8)),
-        lo3, hi3, (unsigned int)(lo3 | (hi3 << 8)));
+
+    pos += sysfs_emit_at(buf, pos,
+        "version=0.2.0\n"
+        "mode=diagnostic_only\n"
+        "register_map=unverified\n"
+        "===== TACHOMETERS =====\n");
+
+    for (i = 0; i < ARRAY_SIZE(fan_lo); i++) {
+        pos += sysfs_emit_at(buf, pos,
+            "fan%u_candidate: lo=0x%02x hi=0x%02x count=%u\n",
+            i + 1, lo[i], hi[i],
+            (unsigned int)(lo[i] | (hi[i] << 8)));
+    }
+
+    pos += sysfs_emit_at(buf, pos,
+        "===== CONTROL REGISTERS =====\n");
+
+    for (i = 0; i < ARRAY_SIZE(control_regs); i++) {
+        pos += sysfs_emit_at(buf, pos,
+            "reg_%02x=0x%02x (%u)\n",
+            control_regs[i], raw[i], raw[i]);
+    }
+
+    return pos;
 }
+
 static struct kobj_attribute snapshot_attr = __ATTR(snapshot, 0400, snapshot_show, NULL);
 
 static int __init probe_init(void)
@@ -91,5 +130,5 @@ static void __exit probe_exit(void)
 module_init(probe_init);
 module_exit(probe_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("HP 81B3 experimental IT8617 raw tachometer diagnostic (no control writes)");
-MODULE_VERSION("0.1.0");
+MODULE_DESCRIPTION("HP 81B3 experimental IT8617 tachometer and PWM diagnostic");
+MODULE_VERSION("0.2.0");
