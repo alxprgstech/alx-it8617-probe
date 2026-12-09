@@ -56,11 +56,14 @@ sudo "$kdir/scripts/sign-file" sha256 "$key" "$cert" "$module"
 [[ -n "$(sudo modinfo -F signer "$module")" ]] || die "Signature missing."
 
 # Root operations are confined to the module directory for this kernel.
-sudo bash -s -- "$module" "$kernel" <<'ROOT'
+sudo bash -s -- "$module" "$kernel" "$(id -un)" <<'ROOT'
 set -euo pipefail
 umask 077
 src=$1
 kernel=$2
+caller=$3
+# Public kernel module indexes must be readable by unprivileged tools.
+reindex() { (umask 022; depmod -a "$kernel"); }
 [[ "$kernel" == "$(uname -r)" ]]
 [[ ! -d /sys/module/alx_it8617_probe ]] || { echo "Module became loaded; refusing install." >&2; exit 1; }
 dir="/lib/modules/$kernel/updates/alx"
@@ -78,7 +81,7 @@ cleanup() {
         else
             rm -f -- "$dest"
         fi
-        depmod -a "$kernel" || echo "Rollback depmod failed; inspect module indexes." >&2
+        reindex || echo "Rollback depmod failed; inspect module indexes." >&2
     fi
     rm -rf -- "$stage"
     exit "$rc"
@@ -91,11 +94,15 @@ if [[ -e "$dest" ]]; then
 fi
 changed=1
 mv -f -- "$stage/candidate.ko" "$dest"
-depmod -a "$kernel"
+reindex
 [[ "$(modinfo -k "$kernel" -n alx_it8617_probe)" == "$dest" || "$(readlink -f "$(modinfo -k "$kernel" -n alx_it8617_probe)")" == "$(readlink -f "$dest")" ]]
 [[ -n "$(modinfo -F signer "$dest")" ]]
+# Validate the actual caller can resolve the installed module before commit.
+resolved=$(sudo -u "$caller" -- modinfo -k "$kernel" -n alx_it8617_probe)
+[[ "$(readlink -f "$resolved")" == "$(readlink -f "$dest")" ]]
+sudo -u "$caller" -- modinfo -k "$kernel" alx_it8617_probe >/dev/null
 ROOT
 
-printf 'Installed commit: %s\n' "$sha"
 modinfo -k "$kernel" alx_it8617_probe | grep -E '^(filename|version|vermagic|signer):'
+printf 'Installed commit: %s\n' "$sha"
 echo "Module installed on disk; not loaded. HP cooling remains in control."
