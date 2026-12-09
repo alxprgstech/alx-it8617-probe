@@ -23,10 +23,16 @@ kdir="/lib/modules/$kernel/build"
 key=/root/module-signing/MOK.priv
 cert=/root/module-signing/MOK.der
 
+updater_before=$(git rev-parse HEAD:scripts/update.sh)
 git fetch origin main
 git merge --ff-only origin/main
 [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] || die "Local main differs from origin/main."
 sha=$(git rev-parse HEAD)
+if [[ "$(git rev-parse HEAD:scripts/update.sh)" != "$updater_before" ]]; then
+    echo "Updater changed; restarting with the new version."
+    exec 9>&-
+    exec bash "$repo/scripts/update.sh"
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 git archive "$sha" -- Makefile alx_it8617_probe.c | tar -xf - -C "$work"
@@ -36,7 +42,16 @@ module="$work/alx_it8617_probe.ko"
 [[ "$(modinfo -F vermagic "$module" | cut -d' ' -f1)" == "$kernel" ]] || die "Kernel version mismatch."
 sudo test -r "$key"
 sudo test -r "$cert"
-sudo mokutil --test-key "$cert" || die "MOK certificate not enrolled."
+# Older mokutil releases can print a positive result but exit nonzero.
+# Require the exact affirmative output; never accept pending, blocked or
+# missing certificates, and never bypass Secure Boot.
+mok_rc=0
+mok_output=$(sudo env LC_ALL=C mokutil --test-key "$cert" 2>&1) || mok_rc=$?
+printf '%s\n' "$mok_output"
+if [[ "$mok_output" != "$cert is already enrolled" ]]; then
+    die "MOK enrollment could not be confirmed (mokutil exit $mok_rc)."
+fi
+printf 'MOK enrollment confirmed (mokutil exit %s).\n' "$mok_rc"
 sudo "$kdir/scripts/sign-file" sha256 "$key" "$cert" "$module"
 [[ -n "$(sudo modinfo -F signer "$module")" ]] || die "Signature missing."
 
