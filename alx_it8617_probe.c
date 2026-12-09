@@ -8,7 +8,8 @@
 #include <linux/kobject.h>
 #include <linux/sysfs.h>
 #include <linux/mutex.h>
-#include <linux/delay.h>
+#include <linux/workqueue.h>
+#include <linux/jiffies.h>
 
 #define DRV "alx_it8617_probe"
 #define IDX 0x0a35
@@ -17,172 +18,196 @@ static struct kobject *probe_kobj;
 static DEFINE_MUTEX(probe_lock);
 
 /* Register selection is an I/O write, not a write of register contents. */
-static u8 read_reg(u8 reg)
-{
-    outb(reg, IDX);
-    return inb(DAT);
-}
 
-
-
-
-
-#define REG_BANK       0x06
-#define REG_MAIN_CTRL  0x13
-#define REG_FAN_CTRL   0x14
-#define REG_PWM2_CTRL  0x16
-#define REG_PWM2_DUTY  0x6b
-
-#define AUTO_BIT       0x80
-#define BANK_MASK      0x60
-#define TEST_MS        1500
+#define WATCHDOG_MS       100
+#define HEARTBEAT_MS      600
+#define TEST_MS          1500
+#define START_MAX_MC    55000
+#define ABORT_TEMP_MC   60000
 
 static bool bench_only;
-static bool attempted;
+static bool active;
+static bool sensor_valid;
+static int temperature_mc;
+static unsigned long heartbeat;
+static unsigned long deadline;
+
+static u8 sim_ctrl = 0x90;
+static u8 sim_duty = 0x50;
+
+static const char *result = "not_started";
 
 module_param(bench_only, bool, 0400);
-MODULE_PARM_DESC(bench_only,
-    "Enable experimental bench test with independent CPU cooling");
+MODULE_PARM_DESC(bench_only, "Enable simulation interface only");
 
-static bool bank_zero(void)
+static void watchdog_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(watchdog_work, watchdog_fn);
+
+static void finish_locked(const char *reason)
 {
-    return !(read_reg(REG_BANK) & BANK_MASK);
+    if (!active)
+        return;
+
+    sim_ctrl = 0x90;
+    sim_duty = 0x50;
+    active = false;
+    result = reason;
+
+    pr_info(DRV ": simulation restored: reason=%s\n",
+            reason);
 }
 
-static bool profile_matches(void)
+static void check_locked(void)
 {
-    return bank_zero() &&
-        read_reg(REG_MAIN_CTRL) == 0x60 &&
-        read_reg(REG_FAN_CTRL) == 0xc0 &&
-        read_reg(REG_PWM2_CTRL) == 0x90 &&
-        read_reg(REG_PWM2_DUTY) == 0x50 &&
-        bank_zero();
+    if (!active)
+        return;
+
+    if (!sensor_valid) {
+        finish_locked("sensor_error");
+    } else if (temperature_mc >= ABORT_TEMP_MC) {
+        finish_locked("overtemperature");
+    } else if (time_after_eq(jiffies,
+               heartbeat + msecs_to_jiffies(HEARTBEAT_MS))) {
+        finish_locked("heartbeat_timeout");
+    } else if (sim_ctrl != 0x10 || sim_duty != 0xff) {
+        finish_locked("firmware_interference");
+    } else if (time_after_eq(jiffies, deadline)) {
+        finish_locked("completed");
+    }
 }
 
-static bool write_checked(u8 reg, u8 value)
+static void watchdog_fn(struct work_struct *work)
 {
-    if (!bank_zero())
-        return false;
+    mutex_lock(&probe_lock);
 
-    outb(reg, IDX);
-    outb(value, DAT);
+    check_locked();
 
-    return bank_zero() && read_reg(reg) == value;
+    if (active)
+        schedule_delayed_work(
+            &watchdog_work,
+            msecs_to_jiffies(WATCHDOG_MS));
+
+    mutex_unlock(&probe_lock);
+}
+
+static void simulation_shutdown(void)
+{
+    mutex_lock(&probe_lock);
+    finish_locked("module_unload");
+    mutex_unlock(&probe_lock);
+
+    cancel_delayed_work_sync(&watchdog_work);
 }
 
 static ssize_t snapshot_show(struct kobject *kobj,
                              struct kobj_attribute *attr,
                              char *buf)
 {
-    u8 bank, ctrl = 0, duty = 0;
-    bool ready = false;
+    ssize_t ret;
 
     mutex_lock(&probe_lock);
 
-    bank = read_reg(REG_BANK);
-
-    if (!(bank & BANK_MASK)) {
-        ctrl = read_reg(REG_PWM2_CTRL);
-        duty = read_reg(REG_PWM2_DUTY);
-        ready = profile_matches();
-    }
+    ret = sysfs_emit(buf,
+        "version=0.3.1\n"
+        "mode=simulation_only\n"
+        "hardware_writes=disabled\n"
+        "bench_enabled=%s\n"
+        "active=%s\n"
+        "sensor_valid=%s\n"
+        "temperature_mC=%d\n"
+        "sim_ctrl=0x%02x\n"
+        "sim_duty=0x%02x\n"
+        "result=%s\n",
+        bench_only ? "yes" : "no",
+        active ? "yes" : "no",
+        sensor_valid ? "yes" : "no",
+        temperature_mc,
+        sim_ctrl, sim_duty,
+        result);
 
     mutex_unlock(&probe_lock);
-
-    return sysfs_emit(buf,
-        "version=0.3.0\n"
-        "bank_raw=0x%02x\n"
-        "bank=%u\n"
-        "pwm2_ctrl_candidate=0x%02x\n"
-        "pwm2_duty_candidate=0x%02x\n"
-        "profile_matches=%s\n"
-        "bench_enabled=%s\n"
-        "register_map=experimental\n",
-        bank, (bank & BANK_MASK) >> 5,
-        ctrl, duty,
-        ready ? "yes" : "no",
-        bench_only ? "yes" : "no");
+    return ret;
 }
 
 static ssize_t test_store(struct kobject *kobj,
                           struct kobj_attribute *attr,
                           const char *buf, size_t count)
 {
-    u8 old_ctrl, old_duty, manual_ctrl;
-    bool test_ok = false;
-    bool restored = false;
-    bool duty_attempted = false;
-    int ret = -EIO;
+    ssize_t ret = count;
+    int temp;
 
     if (!bench_only)
         return -EPERM;
 
-    if (!sysfs_streq(buf, "INDEPENDENT_COOLING_CONFIRMED"))
-        return -EINVAL;
-
     mutex_lock(&probe_lock);
 
-    if (attempted) {
-        ret = -EBUSY;
-        goto out;
-    }
+    check_locked();
 
-    if (!profile_matches()) {
-        ret = -EINVAL;
-        goto out;
-    }
-
-    attempted = true;
-
-    old_ctrl = read_reg(REG_PWM2_CTRL);
-    old_duty = read_reg(REG_PWM2_DUTY);
-
-    manual_ctrl = old_ctrl & ~AUTO_BIT;
-
-    if (old_ctrl != 0x90 || old_duty != 0x50)
-        goto out;
-
-    pr_warn(DRV ": experimental PWM transaction started\n");
-
-    if (!write_checked(REG_PWM2_CTRL, manual_ctrl))
-        goto restore;
-
-    duty_attempted = true;
-
-    if (!write_checked(REG_PWM2_DUTY, 0xff))
-        goto restore;
-
-    msleep(TEST_MS);
-
-    test_ok = bank_zero() &&
-        read_reg(REG_PWM2_CTRL) == manual_ctrl &&
-        read_reg(REG_PWM2_DUTY) == 0xff;
-
-restore:
-    if (bank_zero()) {
-        u8 current_ctrl = read_reg(REG_PWM2_CTRL);
-
-        if (current_ctrl == manual_ctrl) {
-            if (duty_attempted)
-                write_checked(REG_PWM2_DUTY, old_duty);
-
-            write_checked(REG_PWM2_CTRL, old_ctrl);
+    if (!strncmp(buf, "temp ", 5)) {
+        if (kstrtoint(buf + 5, 10, &temp) ||
+            temp < 0 || temp > 125000) {
+            sensor_valid = false;
+            finish_locked("sensor_error");
+            ret = -EINVAL;
+            goto out;
         }
 
-        restored = bank_zero() &&
-            read_reg(REG_PWM2_CTRL) == old_ctrl &&
-            read_reg(REG_PWM2_DUTY) == old_duty;
+        temperature_mc = temp;
+        sensor_valid = true;
+        heartbeat = jiffies;
+
+        check_locked();
+
+    } else if (sysfs_streq(buf, "start_simulation")) {
+
+        if (active) {
+            ret = -EBUSY;
+            goto out;
+        }
+
+        if (!sensor_valid ||
+            temperature_mc > START_MAX_MC ||
+            time_after_eq(jiffies,
+                heartbeat + msecs_to_jiffies(HEARTBEAT_MS))) {
+            ret = -EAGAIN;
+            goto out;
+        }
+
+        sim_ctrl = 0x10;
+        sim_duty = 0xff;
+        active = true;
+        result = "running";
+
+        deadline = jiffies + msecs_to_jiffies(TEST_MS);
+
+        mod_delayed_work(
+            system_wq,
+            &watchdog_work,
+            msecs_to_jiffies(WATCHDOG_MS));
+
+        pr_info(DRV ": simulation started\n");
+
+    } else if (sysfs_streq(buf, "abort")) {
+
+        finish_locked("manual_abort");
+
+    } else if (sysfs_streq(buf, "sensor_error")) {
+
+        sensor_valid = false;
+        finish_locked("sensor_error");
+
+    } else if (sysfs_streq(buf, "simulate_firmware_change")) {
+
+        if (!active) {
+            ret = -EINVAL;
+            goto out;
+        }
+
+        sim_ctrl = 0x91;
+
+    } else {
+        ret = -EINVAL;
     }
-
-    pr_warn(DRV ": test_ok=%u restored=%u\n",
-            test_ok, restored);
-
-    if (!restored)
-        pr_err(DRV ": RESTORE NOT VERIFIED; "
-               "stop experiment and power down safely\n");
-
-    if (test_ok && restored)
-        ret = count;
 
 out:
     mutex_unlock(&probe_lock);
@@ -250,6 +275,7 @@ static void __exit probe_exit(void)
     if (bench_only)
         sysfs_remove_file(probe_kobj, &test_attr.attr);
     sysfs_remove_file(probe_kobj, &snapshot_attr.attr);
+    simulation_shutdown();
     kobject_put(probe_kobj);
     release_region(IDX, 2);
     pr_info(DRV ": unloaded\n");
@@ -257,5 +283,5 @@ static void __exit probe_exit(void)
 module_init(probe_init);
 module_exit(probe_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("HP 81B3 IT8617 bank-aware tachometer and PWM diagnostic");
-MODULE_VERSION("0.3.0");
+MODULE_DESCRIPTION("ALX IT8617 watchdog simulation");
+MODULE_VERSION("0.3.1");
