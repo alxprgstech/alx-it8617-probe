@@ -249,41 +249,94 @@ static void watchdog_fn(struct work_struct *work)
     mutex_unlock(&probe_lock);
 }
 
+/* SBPEI tables from both F.21 and F.35; see docs/bios-evidence.md.
+ * Only compare bank-zero values; do not program the firmware tables.
+ */
+static const u8 profile_regs[] = {
+    0x0c, 0x13, 0x14, 0x15, 0x16, 0x17, 0x63, 0x6b, 0x73,
+};
+static const u8 bios_profiles[][ARRAY_SIZE(profile_regs)] = {
+    { 0x00, 0x60, 0xc0, 0x00, 0x90, 0x90, 0x80, 0x50, 0x46 },
+    { 0x00, 0x60, 0xc0, 0x00, 0x90, 0x84, 0x80, 0x6e, 0x28 },
+    { 0x00, 0x60, 0xc0, 0x00, 0x90, 0x80, 0x80, 0x91, 0x84 },
+};
+
+static bool read_profile(u8 *values)
+{
+    size_t i;
+
+    if (!hw_bank_zero())
+        return false;
+    for (i = 0; i < ARRAY_SIZE(profile_regs); i++)
+        values[i] = hw_read(profile_regs[i]);
+    return hw_bank_zero();
+}
+
+static unsigned int identify_profile(const u8 *values)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(bios_profiles); i++)
+        if (!memcmp(values, bios_profiles[i], ARRAY_SIZE(profile_regs)))
+            return i + 1;
+    return 0;
+}
+
+/* Setup rejects these three counts before dividing. A BIOS-equivalent
+ * result is not proof of actual RPM or mapping to a physical connector.
+ */
+static bool bios_count_valid(u16 count, bool sample_valid)
+{
+    return sample_valid && count && count != 0x0fff && count != 0xffff;
+}
+
 static ssize_t hardware_snapshot(char *buf)
 {
-    u8 bank = hw_read(REG_BANK), ctrl = 0, duty = 0, main = 0, fan = 0;
+    u8 bank = hw_read(REG_BANK);
+    u8 values[ARRAY_SIZE(profile_regs)], second[ARRAY_SIZE(profile_regs)];
     u16 t2 = 0, t3 = 0;
-    bool valid = false, v2 = false, v3 = false, profile = false;
+    bool valid = false, v2 = false, v3 = false, rpm2, rpm3;
+    unsigned int profile = 0;
     ssize_t n;
+    size_t i;
 
-    if (!(bank & BANK_MASK)) {
-        main = hw_read(REG_MAIN_CTRL);
-        fan = hw_read(REG_FAN_CTRL);
-        ctrl = hw_read(REG_PWM2_CTRL);
-        duty = hw_read(REG_PWM2_DUTY);
+    if (!(bank & BANK_MASK) && read_profile(values)) {
         v2 = hw_tach(0x0e, 0x19, &t2);
         v3 = hw_tach(0x0f, 0x1a, &t3);
-        valid = hw_bank_zero() &&
-                main == hw_read(REG_MAIN_CTRL) &&
-                fan == hw_read(REG_FAN_CTRL) &&
-                ctrl == hw_read(REG_PWM2_CTRL) &&
-                duty == hw_read(REG_PWM2_DUTY) && hw_bank_zero();
+        valid = read_profile(second) &&
+                !memcmp(values, second, sizeof(values)) &&
+                hw_bank_zero();
     }
-    profile = valid && main == 0x60 && fan == 0xc0 &&
-              ctrl == 0x90 && duty == 0x50;
+    if (valid)
+        profile = identify_profile(values);
+
     n = sysfs_emit(buf,
-        "version=0.3.2\nmode=hardware_readonly\n"
+        "version=0.3.3\nmode=hardware_readonly\n"
         "hardware_writes=disabled\nbench_enabled=no\n"
         "register_map=experimental\nbank_raw=0x%02x\n"
         "snapshot_valid=%s\nprofile_matches=%s\n",
-        bank, valid ? "yes" : "no", profile ? "yes" : "no");
+        bank, valid ? "yes" : "no", profile == 1 ? "yes" : "no");
     if (!valid)
         return n;
-    return n + sysfs_emit_at(buf, n,
+
+    n += sysfs_emit_at(buf, n, "bios_profile=%u\n", profile);
+    for (i = 0; i < ARRAY_SIZE(profile_regs); i++)
+        n += sysfs_emit_at(buf, n, "reg_%02x=0x%02x\n",
+                           profile_regs[i], values[i]);
+    rpm2 = bios_count_valid(t2, v2);
+    rpm3 = bios_count_valid(t3, v3);
+    n += sysfs_emit_at(buf, n,
         "pwm2_ctrl_candidate=0x%02x\npwm2_duty_candidate=0x%02x\n"
         "fan2_count=%u\nfan2_sample_valid=%s\n"
-        "fan3_count=%u\nfan3_sample_valid=%s\n",
-        ctrl, duty, t2, v2 ? "yes" : "no", t3, v3 ? "yes" : "no");
+        "fan3_count=%u\nfan3_sample_valid=%s\n"
+        "fan2_bios_rpm_valid=%s\nfan3_bios_rpm_valid=%s\n",
+        values[4], values[7], t2, v2 ? "yes" : "no",
+        t3, v3 ? "yes" : "no", rpm2 ? "yes" : "no", rpm3 ? "yes" : "no");
+    if (rpm2)
+        n += sysfs_emit_at(buf, n, "fan2_bios_rpm=%u\n", 675000U / t2);
+    if (rpm3)
+        n += sysfs_emit_at(buf, n, "fan3_bios_rpm=%u\n", 675000U / t3);
+    return n;
 }
 
 static ssize_t snapshot_show(struct kobject *kobj,
@@ -296,7 +349,7 @@ static ssize_t snapshot_show(struct kobject *kobj,
         ret = hardware_snapshot(buf);
     } else {
         ret = sysfs_emit(buf,
-            "version=0.3.2\nmode=simulation_only\nhardware_writes=disabled\n"
+            "version=0.3.3\nmode=simulation_only\nhardware_writes=disabled\n"
             "bench_enabled=yes\nactive=%s\nsensor_valid=%s\n"
             "temperature_mC=%d\nsim_ctrl=0x%02x\nsim_duty=0x%02x\n"
             "sim_bank=%u\nsaved_ctrl=0x%02x\nsaved_duty=0x%02x\n"
@@ -444,4 +497,4 @@ module_init(probe_init);
 module_exit(probe_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("ALX IT8617 read-only diagnostics and isolated watchdog");
-MODULE_VERSION("0.3.2");
+MODULE_VERSION("0.3.3");
