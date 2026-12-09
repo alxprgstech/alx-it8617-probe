@@ -24,133 +24,39 @@ static u8 read_reg(u8 reg)
 
 
 
-#define REG_BANK 0x4e
-#define BANK_MASK 0x07
-#define RPM_FACTOR 675000U
 
 static ssize_t snapshot_show(struct kobject *kobj,
                              struct kobj_attribute *attr, char *buf)
 {
-    static const u8 fan_lo[] = { 0x0e, 0x0f };
-    static const u8 fan_hi[] = { 0x19, 0x1a };
-    static const char * const fan_names[] = {
-        "CPU_FAN", "SYSTEM_FAN"
-    };
-
-    static const u8 control_regs[] = {
-        0x0c, 0x13, 0x14,
-        0x15, 0x16, 0x17,
-        0x63, 0x6b, 0x73
-    };
-
-    u16 first[ARRAY_SIZE(fan_lo)];
-    u16 second[ARRAY_SIZE(fan_lo)];
-    u8 raw[ARRAY_SIZE(control_regs)];
-    u8 bank_before, bank_middle, bank_after;
-    u8 hi, lo;
-    unsigned int i;
-    ssize_t pos = 0;
+    u8 reg06_a, reg06_b;
+    u8 reg4e_a, reg4e_b;
 
     mutex_lock(&probe_lock);
 
-    bank_before = read_reg(REG_BANK);
+    reg06_a = read_reg(0x06);
+    reg4e_a = read_reg(0x4e);
 
-    if (bank_before & BANK_MASK) {
-        mutex_unlock(&probe_lock);
-
-        return sysfs_emit(buf,
-            "version=0.2.1\n"
-            "status=unexpected_bank\n"
-            "bank_raw=0x%02x\n"
-            "bank=%u\n"
-            "snapshot=aborted\n",
-            bank_before, bank_before & BANK_MASK);
-    }
-
-    for (i = 0; i < ARRAY_SIZE(fan_lo); i++) {
-        hi = read_reg(fan_hi[i]);
-        lo = read_reg(fan_lo[i]);
-        first[i] = ((u16)hi << 8) | lo;
-
-        hi = read_reg(fan_hi[i]);
-        lo = read_reg(fan_lo[i]);
-        second[i] = ((u16)hi << 8) | lo;
-    }
-
-    bank_middle = read_reg(REG_BANK);
-
-    if (bank_middle != bank_before) {
-        mutex_unlock(&probe_lock);
-
-        return sysfs_emit(buf,
-            "version=0.2.1\n"
-            "status=bank_changed\n"
-            "bank_before=0x%02x\n"
-            "bank_middle=0x%02x\n"
-            "snapshot=discarded\n",
-            bank_before, bank_middle);
-    }
-
-    for (i = 0; i < ARRAY_SIZE(control_regs); i++)
-        raw[i] = read_reg(control_regs[i]);
-
-    bank_after = read_reg(REG_BANK);
+    reg06_b = read_reg(0x06);
+    reg4e_b = read_reg(0x4e);
 
     mutex_unlock(&probe_lock);
 
-    if (bank_before != bank_after) {
-        return sysfs_emit(buf,
-            "version=0.2.1\n"
-            "status=bank_changed\n"
-            "bank_before=0x%02x\n"
-            "bank_after=0x%02x\n"
-            "snapshot=discarded\n",
-            bank_before, bank_after);
-    }
-
-    pos += sysfs_emit_at(buf, pos,
-        "version=0.2.1\n"
-        "mode=diagnostic_only\n"
-        "status=ok\n"
-        "bank_raw=0x%02x\n"
-        "bank=%u\n"
-        "bank_checks=passed\n"
-        "tachometer_reference=HP_BIOS_F35\n"
-        "installed_F21_mapping=unverified\n"
-        "===== TACHOMETERS =====\n",
-        bank_before, bank_before & BANK_MASK);
-
-    for (i = 0; i < ARRAY_SIZE(fan_lo); i++) {
-        unsigned int count = second[i];
-
-        pos += sysfs_emit_at(buf, pos,
-            "%s: count_first=%u count_second=%u ",
-            fan_names[i], first[i], second[i]);
-
-        if ((first[i] >> 8) != (second[i] >> 8)) {
-            pos += sysfs_emit_at(buf, pos,
-                "rpm=N/A status=unstable\n");
-        } else if (!count || count == 0x0fff ||
-                   count == 0xffff) {
-            pos += sysfs_emit_at(buf, pos,
-                "rpm=N/A status=invalid_counter\n");
-        } else {
-            pos += sysfs_emit_at(buf, pos,
-                "rpm=%u status=candidate_valid\n",
-                RPM_FACTOR / count);
-        }
-    }
-
-    pos += sysfs_emit_at(buf, pos,
-        "===== CONTROL REGISTERS =====\n");
-
-    for (i = 0; i < ARRAY_SIZE(control_regs); i++) {
-        pos += sysfs_emit_at(buf, pos,
-            "reg_%02x=0x%02x (%u)\n",
-            control_regs[i], raw[i], raw[i]);
-    }
-
-    return pos;
+    return sysfs_emit(buf,
+        "version=0.2.2\n"
+        "mode=bank_diagnostic_only\n"
+        "reg_06_first=0x%02x\n"
+        "reg_06_second=0x%02x\n"
+        "reg_4e_first=0x%02x\n"
+        "reg_4e_second=0x%02x\n"
+        "bank_ite_candidate=%u\n"
+        "bank_previous_candidate=%u\n"
+        "registers_stable=%s\n",
+        reg06_a, reg06_b,
+        reg4e_a, reg4e_b,
+        (reg06_b & 0x60) >> 5,
+        reg4e_b & 0x07,
+        (reg06_a == reg06_b &&
+         reg4e_a == reg4e_b) ? "yes" : "no");
 }
 
 static struct kobj_attribute snapshot_attr = __ATTR(snapshot, 0400, snapshot_show, NULL);
@@ -207,4 +113,4 @@ module_init(probe_init);
 module_exit(probe_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("HP 81B3 IT8617 bank-aware tachometer and PWM diagnostic");
-MODULE_VERSION("0.2.1");
+MODULE_VERSION("0.2.2");
