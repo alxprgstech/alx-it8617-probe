@@ -70,3 +70,49 @@ class ObservationTests(unittest.TestCase):
         d["fan3_bios_rpm_valid"] = "no"
         del d["fan3_bios_rpm"]
         parse(d)
+
+
+def extended_baseline():
+    d = baseline()
+    d.update(version="0.3.4", hardware_control="unavailable",
+             control_blockers="channel,polarity,mode_semantics,ownership,independent_cooling",
+             reg_4e="0x2f", curve_snapshot_valid="yes", curve_matches_bios="yes",
+             reg_6b="0x50", reg_73="0x46")
+    d.update({k: f"0x{v:02x}" for k, v in
+              zip(observe.CURVE_FIELDS, observe.PROFILES[0])})
+    return d
+
+
+class CurveTests(unittest.TestCase):
+    def test_profile_match(self):
+        self.assertEqual(parse(extended_baseline())["curve_matches_bios"], "yes")
+
+    def test_mismatch_is_reported_not_overridden(self):
+        d = extended_baseline()
+        d["curve_69"] = "0x2b"
+        with self.assertRaises(ValueError):
+            parse(d)
+        d["curve_matches_bios"] = "no"
+        parse(d)
+
+    def test_invalid_curve_is_omitted(self):
+        d = extended_baseline()
+        d.update(curve_snapshot_valid="no", curve_matches_bios="no")
+        with self.assertRaises(ValueError):
+            parse(d)
+        for key in observe.CURVE_FIELDS:
+            del d[key]
+        parse(d)
+
+    def test_incomplete_overlap_or_control_claim(self):
+        for key, value in (("curve_68", None), ("curve_6b", "0x51"),
+                           ("curve_73", "0x47"), ("hardware_control", "available"),
+                           ("reg_4e", "0x100"), ("bios_profile", "4")):
+            with self.subTest(key=key):
+                d = extended_baseline()
+                if value is None:
+                    del d[key]
+                else:
+                    d[key] = value
+                with self.assertRaises(ValueError):
+                    parse(d)
