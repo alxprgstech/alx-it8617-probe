@@ -8,6 +8,7 @@
 #include <linux/kobject.h>
 #include <linux/sysfs.h>
 #include <linux/mutex.h>
+#include <linux/delay.h>
 
 #define DRV "alx_it8617_probe"
 #define IDX 0x0a35
@@ -25,41 +26,174 @@ static u8 read_reg(u8 reg)
 
 
 
-static ssize_t snapshot_show(struct kobject *kobj,
-                             struct kobj_attribute *attr, char *buf)
+
+#define REG_BANK       0x06
+#define REG_MAIN_CTRL  0x13
+#define REG_FAN_CTRL   0x14
+#define REG_PWM2_CTRL  0x16
+#define REG_PWM2_DUTY  0x6b
+
+#define AUTO_BIT       0x80
+#define BANK_MASK      0x60
+#define TEST_MS        1500
+
+static bool bench_only;
+static bool attempted;
+
+module_param(bench_only, bool, 0400);
+MODULE_PARM_DESC(bench_only,
+    "Enable experimental bench test with independent CPU cooling");
+
+static bool bank_zero(void)
 {
-    u8 reg06_a, reg06_b;
-    u8 reg4e_a, reg4e_b;
+    return !(read_reg(REG_BANK) & BANK_MASK);
+}
+
+static bool profile_matches(void)
+{
+    return bank_zero() &&
+        read_reg(REG_MAIN_CTRL) == 0x60 &&
+        read_reg(REG_FAN_CTRL) == 0xc0 &&
+        read_reg(REG_PWM2_CTRL) == 0x90 &&
+        read_reg(REG_PWM2_DUTY) == 0x50 &&
+        bank_zero();
+}
+
+static bool write_checked(u8 reg, u8 value)
+{
+    if (!bank_zero())
+        return false;
+
+    outb(reg, IDX);
+    outb(value, DAT);
+
+    return bank_zero() && read_reg(reg) == value;
+}
+
+static ssize_t snapshot_show(struct kobject *kobj,
+                             struct kobj_attribute *attr,
+                             char *buf)
+{
+    u8 bank, ctrl = 0, duty = 0;
+    bool ready = false;
 
     mutex_lock(&probe_lock);
 
-    reg06_a = read_reg(0x06);
-    reg4e_a = read_reg(0x4e);
+    bank = read_reg(REG_BANK);
 
-    reg06_b = read_reg(0x06);
-    reg4e_b = read_reg(0x4e);
+    if (!(bank & BANK_MASK)) {
+        ctrl = read_reg(REG_PWM2_CTRL);
+        duty = read_reg(REG_PWM2_DUTY);
+        ready = profile_matches();
+    }
 
     mutex_unlock(&probe_lock);
 
     return sysfs_emit(buf,
-        "version=0.2.2\n"
-        "mode=bank_diagnostic_only\n"
-        "reg_06_first=0x%02x\n"
-        "reg_06_second=0x%02x\n"
-        "reg_4e_first=0x%02x\n"
-        "reg_4e_second=0x%02x\n"
-        "bank_ite_candidate=%u\n"
-        "bank_previous_candidate=%u\n"
-        "registers_stable=%s\n",
-        reg06_a, reg06_b,
-        reg4e_a, reg4e_b,
-        (reg06_b & 0x60) >> 5,
-        reg4e_b & 0x07,
-        (reg06_a == reg06_b &&
-         reg4e_a == reg4e_b) ? "yes" : "no");
+        "version=0.3.0\n"
+        "bank_raw=0x%02x\n"
+        "bank=%u\n"
+        "pwm2_ctrl_candidate=0x%02x\n"
+        "pwm2_duty_candidate=0x%02x\n"
+        "profile_matches=%s\n"
+        "bench_enabled=%s\n"
+        "register_map=experimental\n",
+        bank, (bank & BANK_MASK) >> 5,
+        ctrl, duty,
+        ready ? "yes" : "no",
+        bench_only ? "yes" : "no");
 }
 
-static struct kobj_attribute snapshot_attr = __ATTR(snapshot, 0400, snapshot_show, NULL);
+static ssize_t test_store(struct kobject *kobj,
+                          struct kobj_attribute *attr,
+                          const char *buf, size_t count)
+{
+    u8 old_ctrl, old_duty, manual_ctrl;
+    bool test_ok = false;
+    bool restored = false;
+    bool duty_attempted = false;
+    int ret = -EIO;
+
+    if (!bench_only)
+        return -EPERM;
+
+    if (!sysfs_streq(buf, "INDEPENDENT_COOLING_CONFIRMED"))
+        return -EINVAL;
+
+    mutex_lock(&probe_lock);
+
+    if (attempted) {
+        ret = -EBUSY;
+        goto out;
+    }
+
+    if (!profile_matches()) {
+        ret = -EINVAL;
+        goto out;
+    }
+
+    attempted = true;
+
+    old_ctrl = read_reg(REG_PWM2_CTRL);
+    old_duty = read_reg(REG_PWM2_DUTY);
+
+    manual_ctrl = old_ctrl & ~AUTO_BIT;
+
+    if (old_ctrl != 0x90 || old_duty != 0x50)
+        goto out;
+
+    pr_warn(DRV ": experimental PWM transaction started\n");
+
+    if (!write_checked(REG_PWM2_CTRL, manual_ctrl))
+        goto restore;
+
+    duty_attempted = true;
+
+    if (!write_checked(REG_PWM2_DUTY, 0xff))
+        goto restore;
+
+    msleep(TEST_MS);
+
+    test_ok = bank_zero() &&
+        read_reg(REG_PWM2_CTRL) == manual_ctrl &&
+        read_reg(REG_PWM2_DUTY) == 0xff;
+
+restore:
+    if (bank_zero()) {
+        u8 current_ctrl = read_reg(REG_PWM2_CTRL);
+
+        if (current_ctrl == manual_ctrl) {
+            if (duty_attempted)
+                write_checked(REG_PWM2_DUTY, old_duty);
+
+            write_checked(REG_PWM2_CTRL, old_ctrl);
+        }
+
+        restored = bank_zero() &&
+            read_reg(REG_PWM2_CTRL) == old_ctrl &&
+            read_reg(REG_PWM2_DUTY) == old_duty;
+    }
+
+    pr_warn(DRV ": test_ok=%u restored=%u\n",
+            test_ok, restored);
+
+    if (!restored)
+        pr_err(DRV ": RESTORE NOT VERIFIED; "
+               "stop experiment and power down safely\n");
+
+    if (test_ok && restored)
+        ret = count;
+
+out:
+    mutex_unlock(&probe_lock);
+    return ret;
+}
+
+static struct kobj_attribute snapshot_attr =
+    __ATTR(snapshot, 0400, snapshot_show, NULL);
+
+static struct kobj_attribute test_attr =
+    __ATTR(test, 0200, NULL, test_store);
 
 static int __init probe_init(void)
 {
@@ -95,7 +229,16 @@ static int __init probe_init(void)
         kobject_put(probe_kobj);
         goto release_ports;
     }
-    pr_info(DRV ": diagnostic only, ports reserved; no I/O until snapshot read\n");
+    if (bench_only) {
+        err = sysfs_create_file(probe_kobj, &test_attr.attr);
+        if (err) {
+            sysfs_remove_file(probe_kobj, &snapshot_attr.attr);
+            kobject_put(probe_kobj);
+            goto release_ports;
+        }
+    }
+
+    pr_info(DRV ": loaded; bench_only=%u\n", bench_only);
     return 0;
 release_ports:
     release_region(IDX, 2);
@@ -104,6 +247,8 @@ release_ports:
 
 static void __exit probe_exit(void)
 {
+    if (bench_only)
+        sysfs_remove_file(probe_kobj, &test_attr.attr);
     sysfs_remove_file(probe_kobj, &snapshot_attr.attr);
     kobject_put(probe_kobj);
     release_region(IDX, 2);
@@ -113,4 +258,4 @@ module_init(probe_init);
 module_exit(probe_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("HP 81B3 IT8617 bank-aware tachometer and PWM diagnostic");
-MODULE_VERSION("0.2.2");
+MODULE_VERSION("0.3.0");
