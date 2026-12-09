@@ -290,39 +290,91 @@ static bool bios_count_valid(u16 count, bool sample_valid)
     return sample_valid && count && count != 0x0fff && count != 0xffff;
 }
 
+/* Additional raw initialization bytes from SBPEI in both BIOS images.
+ * Their semantics depend on the controller mode and are not an ABI.
+ * Do not interpret them as live duty or program them.
+ */
+static const u8 curve_regs[] = {
+    0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e,
+    0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76,
+};
+static const u8 bios_curves[][ARRAY_SIZE(curve_regs)] = {
+    { 0x00, 0x2a, 0x5a, 0x50, 0x28, 0x02, 0x0f,
+      0x00, 0x2a, 0x5a, 0x46, 0x10, 0x02, 0x0f },
+    { 0x00, 0x2c, 0x4b, 0x6e, 0x95, 0x03, 0x0f,
+      0x00, 0x2d, 0x46, 0x28, 0xbc, 0x02, 0x0f },
+    { 0x00, 0x2a, 0x5a, 0x91, 0x10, 0x02, 0x0f,
+      0x00, 0x2a, 0x32, 0x84, 0x78, 0x02, 0x0f },
+};
+
+static bool read_curve(u8 *values)
+{
+    size_t i;
+
+    if (!hw_bank_zero())
+        return false;
+    for (i = 0; i < ARRAY_SIZE(curve_regs); i++)
+        values[i] = hw_read(curve_regs[i]);
+    return hw_bank_zero();
+}
+
 static ssize_t hardware_snapshot(char *buf)
 {
-    u8 bank = hw_read(REG_BANK);
+    u8 bank = hw_read(REG_BANK), marker_4e = 0;
     u8 values[ARRAY_SIZE(profile_regs)], second[ARRAY_SIZE(profile_regs)];
+    u8 curve[ARRAY_SIZE(curve_regs)], curve_second[ARRAY_SIZE(curve_regs)];
     u16 t2 = 0, t3 = 0;
     bool valid = false, v2 = false, v3 = false, rpm2, rpm3;
+    bool curve_valid = false, curve_matches = false;
     unsigned int profile = 0;
     ssize_t n;
     size_t i;
 
-    if (!(bank & BANK_MASK) && read_profile(values)) {
-        v2 = hw_tach(0x0e, 0x19, &t2);
-        v3 = hw_tach(0x0f, 0x1a, &t3);
-        valid = read_profile(second) &&
-                !memcmp(values, second, sizeof(values)) &&
-                hw_bank_zero();
+    if (!(bank & BANK_MASK)) {
+        marker_4e = hw_read(0x4e);
+        if (read_profile(values)) {
+            v2 = hw_tach(0x0e, 0x19, &t2);
+            v3 = hw_tach(0x0f, 0x1a, &t3);
+            curve_valid = read_curve(curve) && read_curve(curve_second) &&
+                          !memcmp(curve, curve_second, sizeof(curve));
+            valid = read_profile(second) &&
+                    !memcmp(values, second, sizeof(values)) &&
+                    hw_bank_zero() && hw_read(0x4e) == marker_4e &&
+                    hw_read(REG_BANK) == bank;
+        }
     }
-    if (valid)
+    if (valid) {
         profile = identify_profile(values);
+        /* The two overlapping bytes must agree with the base snapshot. */
+        curve_valid = curve_valid && curve[3] == values[7] &&
+                      curve[10] == values[8];
+        curve_matches = curve_valid && profile &&
+                        !memcmp(curve, bios_curves[profile - 1], sizeof(curve));
+    }
 
     n = sysfs_emit(buf,
-        "version=0.3.3\nmode=hardware_readonly\n"
+        "version=0.3.4\nmode=hardware_readonly\n"
         "hardware_writes=disabled\nbench_enabled=no\n"
         "register_map=experimental\nbank_raw=0x%02x\n"
-        "snapshot_valid=%s\nprofile_matches=%s\n",
+        "snapshot_valid=%s\nprofile_matches=%s\n"
+        "hardware_control=unavailable\n"
+        "control_blockers=channel,polarity,mode_semantics,ownership,independent_cooling\n",
         bank, valid ? "yes" : "no", profile == 1 ? "yes" : "no");
     if (!valid)
         return n;
 
-    n += sysfs_emit_at(buf, n, "bios_profile=%u\n", profile);
+    n += sysfs_emit_at(buf, n,
+        "bios_profile=%u\nreg_4e=0x%02x\n"
+        "curve_snapshot_valid=%s\ncurve_matches_bios=%s\n",
+        profile, marker_4e, curve_valid ? "yes" : "no",
+        curve_matches ? "yes" : "no");
     for (i = 0; i < ARRAY_SIZE(profile_regs); i++)
         n += sysfs_emit_at(buf, n, "reg_%02x=0x%02x\n",
                            profile_regs[i], values[i]);
+    if (curve_valid)
+        for (i = 0; i < ARRAY_SIZE(curve_regs); i++)
+            n += sysfs_emit_at(buf, n, "curve_%02x=0x%02x\n",
+                               curve_regs[i], curve[i]);
     rpm2 = bios_count_valid(t2, v2);
     rpm3 = bios_count_valid(t3, v3);
     n += sysfs_emit_at(buf, n,
@@ -349,7 +401,7 @@ static ssize_t snapshot_show(struct kobject *kobj,
         ret = hardware_snapshot(buf);
     } else {
         ret = sysfs_emit(buf,
-            "version=0.3.3\nmode=simulation_only\nhardware_writes=disabled\n"
+            "version=0.3.4\nmode=simulation_only\nhardware_writes=disabled\n"
             "bench_enabled=yes\nactive=%s\nsensor_valid=%s\n"
             "temperature_mC=%d\nsim_ctrl=0x%02x\nsim_duty=0x%02x\n"
             "sim_bank=%u\nsaved_ctrl=0x%02x\nsaved_duty=0x%02x\n"
@@ -497,4 +549,4 @@ module_init(probe_init);
 module_exit(probe_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("ALX IT8617 read-only diagnostics and isolated watchdog");
-MODULE_VERSION("0.3.3");
+MODULE_VERSION("0.3.4");

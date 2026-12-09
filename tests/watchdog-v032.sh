@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Run only on a test host with a built/signed v0.3.2/v0.3.3 module.
+# Run only on a test host with a built/signed v0.3.2/v0.3.3/v0.3.4 module.
 set -euo pipefail
 module=$(realpath "${1:-./alx_it8617_probe.ko}")
 base=/sys/kernel/alx_it8617_probe
 [[ $EUID -eq 0 ]]
-case "$(modinfo -F version "$module")" in 0.3.2|0.3.3) ;; *) exit 1 ;; esac
+case "$(modinfo -F version "$module")" in 0.3.2|0.3.3|0.3.4) ;; *) exit 1 ;; esac
 [[ "$(modinfo -F description "$module")" == "ALX IT8617 read-only diagnostics and isolated watchdog" ]]
 [[ ! -d /sys/module/alx_it8617_probe ]]
 loaded=0
