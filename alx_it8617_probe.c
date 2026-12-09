@@ -23,46 +23,122 @@ static u8 read_reg(u8 reg)
 }
 
 
+
+#define REG_BANK 0x4e
+#define BANK_MASK 0x07
+#define RPM_FACTOR 675000U
+
 static ssize_t snapshot_show(struct kobject *kobj,
                              struct kobj_attribute *attr, char *buf)
 {
-    static const u8 fan_lo[] = { 0x0d, 0x0e, 0x0f };
-    static const u8 fan_hi[] = { 0x18, 0x19, 0x1a };
+    static const u8 fan_lo[] = { 0x0e, 0x0f };
+    static const u8 fan_hi[] = { 0x19, 0x1a };
+    static const char * const fan_names[] = {
+        "CPU_FAN", "SYSTEM_FAN"
+    };
+
     static const u8 control_regs[] = {
         0x0c, 0x13, 0x14,
         0x15, 0x16, 0x17,
         0x63, 0x6b, 0x73
     };
 
-    u8 lo[ARRAY_SIZE(fan_lo)];
-    u8 hi[ARRAY_SIZE(fan_hi)];
+    u16 first[ARRAY_SIZE(fan_lo)];
+    u16 second[ARRAY_SIZE(fan_lo)];
     u8 raw[ARRAY_SIZE(control_regs)];
-    ssize_t pos = 0;
+    u8 bank_before, bank_middle, bank_after;
+    u8 hi, lo;
     unsigned int i;
+    ssize_t pos = 0;
 
     mutex_lock(&probe_lock);
 
+    bank_before = read_reg(REG_BANK);
+
+    if (bank_before & BANK_MASK) {
+        mutex_unlock(&probe_lock);
+
+        return sysfs_emit(buf,
+            "version=0.2.1\n"
+            "status=unexpected_bank\n"
+            "bank_raw=0x%02x\n"
+            "bank=%u\n"
+            "snapshot=aborted\n",
+            bank_before, bank_before & BANK_MASK);
+    }
+
     for (i = 0; i < ARRAY_SIZE(fan_lo); i++) {
-        lo[i] = read_reg(fan_lo[i]);
-        hi[i] = read_reg(fan_hi[i]);
+        hi = read_reg(fan_hi[i]);
+        lo = read_reg(fan_lo[i]);
+        first[i] = ((u16)hi << 8) | lo;
+
+        hi = read_reg(fan_hi[i]);
+        lo = read_reg(fan_lo[i]);
+        second[i] = ((u16)hi << 8) | lo;
+    }
+
+    bank_middle = read_reg(REG_BANK);
+
+    if (bank_middle != bank_before) {
+        mutex_unlock(&probe_lock);
+
+        return sysfs_emit(buf,
+            "version=0.2.1\n"
+            "status=bank_changed\n"
+            "bank_before=0x%02x\n"
+            "bank_middle=0x%02x\n"
+            "snapshot=discarded\n",
+            bank_before, bank_middle);
     }
 
     for (i = 0; i < ARRAY_SIZE(control_regs); i++)
         raw[i] = read_reg(control_regs[i]);
 
+    bank_after = read_reg(REG_BANK);
+
     mutex_unlock(&probe_lock);
 
+    if (bank_before != bank_after) {
+        return sysfs_emit(buf,
+            "version=0.2.1\n"
+            "status=bank_changed\n"
+            "bank_before=0x%02x\n"
+            "bank_after=0x%02x\n"
+            "snapshot=discarded\n",
+            bank_before, bank_after);
+    }
+
     pos += sysfs_emit_at(buf, pos,
-        "version=0.2.0\n"
+        "version=0.2.1\n"
         "mode=diagnostic_only\n"
-        "register_map=unverified\n"
-        "===== TACHOMETERS =====\n");
+        "status=ok\n"
+        "bank_raw=0x%02x\n"
+        "bank=%u\n"
+        "bank_checks=passed\n"
+        "tachometer_reference=HP_BIOS_F35\n"
+        "installed_F21_mapping=unverified\n"
+        "===== TACHOMETERS =====\n",
+        bank_before, bank_before & BANK_MASK);
 
     for (i = 0; i < ARRAY_SIZE(fan_lo); i++) {
+        unsigned int count = second[i];
+
         pos += sysfs_emit_at(buf, pos,
-            "fan%u_candidate: lo=0x%02x hi=0x%02x count=%u\n",
-            i + 1, lo[i], hi[i],
-            (unsigned int)(lo[i] | (hi[i] << 8)));
+            "%s: count_first=%u count_second=%u ",
+            fan_names[i], first[i], second[i]);
+
+        if ((first[i] >> 8) != (second[i] >> 8)) {
+            pos += sysfs_emit_at(buf, pos,
+                "rpm=N/A status=unstable\n");
+        } else if (!count || count == 0x0fff ||
+                   count == 0xffff) {
+            pos += sysfs_emit_at(buf, pos,
+                "rpm=N/A status=invalid_counter\n");
+        } else {
+            pos += sysfs_emit_at(buf, pos,
+                "rpm=%u status=candidate_valid\n",
+                RPM_FACTOR / count);
+        }
     }
 
     pos += sysfs_emit_at(buf, pos,
@@ -130,5 +206,5 @@ static void __exit probe_exit(void)
 module_init(probe_init);
 module_exit(probe_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("HP 81B3 experimental IT8617 tachometer and PWM diagnostic");
-MODULE_VERSION("0.2.0");
+MODULE_DESCRIPTION("HP 81B3 IT8617 bank-aware tachometer and PWM diagnostic");
+MODULE_VERSION("0.2.1");
