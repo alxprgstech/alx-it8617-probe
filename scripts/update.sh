@@ -38,7 +38,7 @@ sudo test -r "$key"
 sudo test -r "$cert"
 sudo mokutil --test-key "$cert" || die "MOK certificate not enrolled."
 sudo "$kdir/scripts/sign-file" sha256 "$key" "$cert" "$module"
-[[ -n "$(modinfo -F signer "$module")" ]] || die "Signature missing."
+[[ -n "$(sudo modinfo -F signer "$module")" ]] || die "Signature missing."
 
 # Root operations are confined to the module directory for this kernel.
 sudo bash -s -- "$module" "$kernel" <<'ROOT'
