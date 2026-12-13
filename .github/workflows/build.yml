@@ -18,7 +18,7 @@ jobs:
       - name: Check shell syntax (no execution)
         run: bash -n scripts/update.sh && bash -n tests/watchdog-v031.sh && bash -n tests/watchdog-v032.sh
       - name: Check observation tool
-        run: python3 -m unittest discover -s tests -p 'test_observe.py'
+        run: python3 -m unittest discover -s tests -v
       - name: Build module (no loading)
         shell: bash
         run: |

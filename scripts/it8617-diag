@@ -1,0 +1,1207 @@
+#!/usr/bin/env python3
+"""Passive HP Iris-A8 diagnostics and offline evidence export."""
+
+import argparse
+from collections import Counter, defaultdict
+import csv
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+from observe import BASE, HWMON, CURVE_REGS, PROFILES, parse_snapshot
+
+
+VERSION = "0.4.0"
+SCHEMA = 1
+FANS = (2, 3, 5)
+FAN_REGS = {2: (0x19, 0x0E), 3: (0x1A, 0x0F), 5: (0x83, 0x82)}
+PROFILE_REGS = (0x0C, 0x13, 0x14, 0x15, 0x16, 0x17, 0x63, 0x6B, 0x73)
+BIOS_PROFILES = (
+    (0, 0x60, 0xC0, 0, 0x90, 0x90, 0x80, 0x50, 0x46),
+    (0, 0x60, 0xC0, 0, 0x90, 0x84, 0x80, 0x6E, 0x28),
+    (0, 0x60, 0xC0, 0, 0x90, 0x80, 0x80, 0x91, 0x84),
+)
+TEMPS = tuple(range(0x29, 0x2F))
+VOLTS = (0x20, 0x21, 0x22, 0x24, 0x25, 0x26)
+PWM = (0x15, 0x16, 0x17, 0x63, 0x6B, 0x73)
+PWM_CURVE = tuple(sorted(set(PWM) | set(CURVE_REGS)))
+CONTEXT = ("consistent", "bank_changed", "bank_unsupported", "marker_changed",
+           "legacy_unbracketed")
+KINDS = ("hardware", "historical", "synthetic")
+PHASES = ("unspecified", "idle", "normal-load", "warming", "cooldown")
+REFERENCES = ("optical", "external-tachometer", "independent-controller")
+HEADERS = ("CFAN", "SFAN", "SFAN2", "unknown")
+PROBE = BASE / "diagnostic"
+DMI = Path("/sys/class/dmi/id")
+EXTERNAL_TEMPS = {"k10temp", "coretemp"}
+LABELS = {"Tctl", "Tdie", "Tccd", "Package", "Core"}
+ERRORS = ("interface_missing", "permission_denied", "interface_io_error",
+          "invalid_interface_data")
+HISTORY = "hardware-observation.csv"
+FOLLOWUP = Path("docs/it8617e-followup")
+ROOT = Path(__file__).resolve().parent
+ROOT = ROOT.parent if (ROOT.parent / FOLLOWUP).is_dir() else ROOT
+BASE_COMMIT = "9915f9414698aeb13b4fd8d1ce28400443d8a96f"
+REPOSITORY = "https://github.com/alxprgstech/alx-it8617-probe"
+MAX_ROW = 65536
+
+
+def json_text(value):
+    return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def read_text(path):
+    return path.read_text(encoding="utf-8").strip()
+
+
+def maybe_text(path):
+    try:
+        return read_text(path)
+    except OSError:
+        return None
+
+
+def match_text(value, pattern):
+    return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
+
+
+def integer(value, upper, lower=0):
+    return value if type(value) is int and lower <= value <= upper else None
+
+
+def one_of(value, choices, fallback=None):
+    return value if value in choices else fallback
+
+
+def register_key(index):
+    return f"reg_{index:02x}"
+
+
+def parse_byte(value):
+    if not match_text(value, r"0x[0-9a-f]{2}"):
+        raise ValueError("Malformed register byte")
+    return int(value, 16)
+
+
+def raw_series(path):
+    with path.open(encoding="utf-8") as file:
+        while line := file.readline(MAX_ROW + 1):
+            if len(line) > MAX_ROW:
+                raise ValueError("Oversized JSONL record")
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError:
+                if not line.endswith("\n"):
+                    yield {"errors": ["invalid_interface_data"]}
+                    break
+                raise
+
+
+def atomic_write(path, content):
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".diag-")
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(content.encode("utf-8") if isinstance(content, str) else content)
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def decode_probe(text):
+    fields = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or not key or key in fields:
+            raise ValueError("Malformed diagnostic line")
+        fields[key] = value
+    if (fields.get("schema"), fields.get("mode"), fields.get("reg_4f_status")) != (
+            "1", "hardware_readonly", "excluded_unverified"):
+        raise ValueError("Unsupported diagnostic ABI or mode")
+    context = fields["context"]
+    if context not in CONTEXT[:-1]:
+        raise ValueError("Unrecognized hardware context")
+    result = {
+        "context": context,
+        "profile_stable": fields["profile_stable"] == "1",
+        "curve_stable": fields["curve_stable"] == "1",
+        "registers": {}, "curve": {}, "tach": {},
+        "started_ns": int(fields["started_ns"]),
+        "ended_ns": int(fields["ended_ns"]),
+    }
+    for key in ("bank_before", "bank_after", "marker_before", "marker_after"):
+        if key in fields:
+            result[key] = parse_byte(fields[key])
+    for index in PROFILE_REGS + TEMPS + VOLTS:
+        key = register_key(index)
+        if key in fields:
+            result["registers"][f"{index:02x}"] = parse_byte(fields[key])
+    for index in CURVE_REGS:
+        key = f"curve_{index:02x}"
+        if key in fields:
+            result["curve"][f"{index:02x}"] = parse_byte(fields[key])
+    for fan in FANS:
+        prefix = f"fan{fan}"
+        status = fields[prefix + "_status"]
+        attempts = []
+        for i in range(1, 4):
+            key = f"{prefix}_try{i}"
+            if key not in fields:
+                break
+            value = fields[key]
+            if not match_text(value, r"(?:[a-f0-9]{2},){4}[a-f0-9]{2}"):
+                raise ValueError("Malformed tach attempt")
+            attempts.append([int(byte, 16) for byte in value.split(",")])
+        if ((status == "unavailable") != (not attempts)
+                or status not in ("unavailable", "stable", "unstable")):
+            raise ValueError("Invalid tach status")
+        result["tach"][str(fan)] = {"status": status, "attempts": attempts}
+    if (context == "consistent" and
+            (result.get("bank_before", 0x60) & 0x60
+             or result.get("bank_after") != result.get("bank_before")
+             or result.get("marker_before") is None
+             or result.get("marker_after") != result.get("marker_before"))):
+        raise ValueError("Inconsistent diagnostic context")
+    if set(("bank_before", "bank_after")) - result.keys():
+        raise ValueError("Missing bank context")
+    return fields["version"], fields["source_sha256"], result
+
+
+def board_info(dmi=DMI):
+    board = maybe_text(dmi / "board_name")
+    vendor = maybe_text(dmi / "board_vendor")
+    return {
+        "board": "HP Iris-A8" if vendor in ("HP", "Hewlett-Packard") and board == "81B3" else None,
+        "ssid": board if board == "81B3" else None,
+        "bios": match_text(maybe_text(dmi / "bios_version"), r"F\.[0-9]{2}"),
+        "chip_id": "0x8617" if vendor in ("HP", "Hewlett-Packard") and board == "81B3" else None,
+    }
+
+
+def sources(hwmon=HWMON):
+    for device in sorted(hwmon.glob("hwmon*")):
+        driver = maybe_text(device / "name")
+        if driver not in EXTERNAL_TEMPS:
+            continue
+        for path in sorted(device.glob("temp*_input")):
+            channel = path.name.removesuffix("_input")
+            if not match_text(channel, r"temp[1-9][0-9]?"):
+                continue
+            label = (maybe_text(path.with_name(channel + "_label")) or "").split()
+            label = label[0] if label else None
+            if label is None and driver == "k10temp" and channel == "temp1":
+                label = "Tctl"
+            if label and re.fullmatch(r"Tccd[1-9][0-9]?", label):
+                label = "Tccd"
+            yield driver, channel, one_of(label, LABELS), path
+
+
+class Live:
+    def __init__(self, path=PROBE, dmi=DMI, hwmon=HWMON):
+        self.path = path
+        self.board = board_info(dmi)
+        self.temps = list(sources(hwmon))
+        self.kernel = platform.release()
+
+    def capture(self):
+        row = dict(schema=SCHEMA, kind="hardware", utc=utc(),
+                   monotonic_ns=time.monotonic_ns(), kernel=self.kernel,
+                   **self.board)
+        row["errors"] = []
+        try:
+            row["module"], row["source_sha256"], row["diagnostic"] = decode_probe(
+                read_text(self.path))
+        except FileNotFoundError:
+            row["errors"].append("interface_missing")
+        except PermissionError:
+            row["errors"].append("permission_denied")
+        except OSError:
+            row["errors"].append("interface_io_error")
+        except (ValueError, KeyError):
+            row["errors"].append("invalid_interface_data")
+        row["hwmon"] = []
+        for driver, channel, label, path in self.temps:
+            measured = maybe_text(path)
+            value = int(measured) if match_text(measured, r"-?[0-9]{1,6}") else None
+            row["hwmon"].append(dict(driver=driver, channel=channel, label=label,
+                                     mC=value, monotonic_ns=time.monotonic_ns()))
+        return snapshot(row)
+
+
+def safe_tach(raw, historical):
+    attempts = []
+    for attempt in raw.get("attempts", [])[:3]:
+        if (isinstance(attempt, list) and len(attempt) == 5
+                and all(integer(value, 255) is not None for value in attempt)):
+            attempts.append(attempt)
+    status = one_of(raw.get("status"), ("stable", "unstable"), "unavailable")
+    count = integer(raw.get("historical_count"), 65535) if historical else None
+    if attempts:
+        h1, l1, h2, l2, h3 = attempts[-1]
+        count = (h1 << 8) | l1
+        status = "stable" if status == "stable" and h1 == h2 == h3 and l1 == l2 else "unstable"
+    elif count is None:
+        status = "unavailable"
+    return {"status": status, "attempts": attempts, "historical_count": count if historical else None}
+
+
+def decode_fan(fan, entry, context):
+    attempts = entry["attempts"]
+    high, low = attempts[-1][:2] if attempts else (None, None)
+    count = ((high << 8) | low) if attempts else entry["historical_count"]
+    arithmetic = 675000 // count if count else None
+    status = entry["status"]
+    if status != "unavailable" and context not in ("consistent", "legacy_unbracketed"):
+        status = "context_unreliable"
+    special = {0: "0x0000", 0xFFF: "0x0FFF", 0xFFFF: "0xFFFF"}.get(count)
+    overview = None if count in (None, 0, 0xFFFF) else arithmetic & 0xFFFF
+    direct = None if count in (None, 0, 0xFFF, 0xFFFF) else arithmetic
+    return {
+        "high_register": FAN_REGS[fan][0], "low_register": FAN_REGS[fan][1],
+        "high": high, "low": low, "raw_count": count, "status": status,
+        "attempts": attempts, "special": special,
+        "above_0x0fff": count is not None and count > 0xFFF,
+        "arithmetic_rpm": arithmetic, "bios_overview_rpm_u16": overview,
+        "bios_direct_rpm": direct if fan in (2, 3) else None,
+        "oemdxe_post": ("not_attested" if fan == 5 else None if count is None
+                        else "error_compare_match" if count in (0xFFF, 0xFFFF)
+                        else "error_compare_no_match"),
+        "physical_rpm_verified": False,
+    }
+
+
+def keyed_bytes(source, indices):
+    return {f"{i:02x}": value for i in indices
+            if (value := integer(source.get(f"{i:02x}"), 255)) is not None}
+
+
+def clean_diagnostic(raw, historical):
+    context = one_of(raw.get("context"), CONTEXT if historical else CONTEXT[:-1])
+    banks = {key: integer(raw.get(key), 255) for key in
+             ("bank_before", "bank_after", "marker_before", "marker_after")}
+    if context == "consistent":
+        if (banks["bank_before"] is None or banks["bank_before"] & 0x60
+                or banks["bank_before"] != banks["bank_after"]):
+            context = "bank_changed"
+        elif banks["marker_before"] is None or banks["marker_before"] != banks["marker_after"]:
+            context = "marker_changed"
+    return {
+        "context": context, **banks, "reg_4f_status": "excluded_unverified",
+        "started_ns": integer(raw.get("started_ns"), 2**64 - 1),
+        "ended_ns": integer(raw.get("ended_ns"), 2**64 - 1),
+        "profile_stable": raw.get("profile_stable") is True,
+        "curve_stable": raw.get("curve_stable") is True,
+        "registers": keyed_bytes(raw.get("registers", {}), PROFILE_REGS + TEMPS + VOLTS),
+        "curve": keyed_bytes(raw.get("curve", {}), CURVE_REGS),
+        "tach": {str(fan): safe_tach(raw.get("tach", {}).get(str(fan), {}), historical)
+                 for fan in FANS},
+    }
+
+
+def clean_hwmon(values):
+    return [dict(driver=item["driver"], channel=item["channel"],
+                 label=one_of(item.get("label"), LABELS),
+                 mC=integer(item.get("mC"), 200000, -100000),
+                 monotonic_ns=integer(item.get("monotonic_ns"), 2**64 - 1))
+            for item in values[:64]
+            if item.get("driver") in EXTERNAL_TEMPS
+            and match_text(item.get("channel"), r"temp[1-9][0-9]?")]
+
+
+def snapshot(row):
+    if row.get("schema", SCHEMA) != SCHEMA:
+        raise ValueError("Unsupported snapshot schema")
+    kind = one_of(row.get("kind"), KINDS, "synthetic")
+    diag = clean_diagnostic(row.get("diagnostic", {}), kind == "historical")
+    regs, curve = diag["registers"], diag["curve"]
+    context = diag["context"]
+    comparable = context in ("consistent", "legacy_unbracketed")
+    measurement = "experimental" if comparable else "context_unreliable"
+    profile_values = tuple(regs.get(f"{index:02x}") for index in PROFILE_REGS)
+    profile_id = (BIOS_PROFILES.index(profile_values) + 1
+                  if comparable and diag["profile_stable"] and profile_values in BIOS_PROFILES else None)
+    curve_values = tuple(curve.get(f"{index:02x}") for index in CURVE_REGS)
+    curve_id = (PROFILES.index(curve_values) + 1
+                if comparable and diag["curve_stable"] and curve_values in PROFILES else None)
+    marker = diag["marker_before"]
+    experimental_excluded = context == "consistent" and marker != 0x3F and bool(marker & 7)
+    pwm = {}
+    for index in PWM_CURVE:
+        key = f"{index:02x}"
+        raw = regs.get(key, curve.get(key))
+        candidate = ("fan control byte" if index in (0x15, 0x16, 0x17)
+                     else "initial automatic duty candidate" if index in (0x63, 0x6B, 0x73)
+                     else "automatic curve parameter candidate")
+        stable = diag["profile_stable"] if key in regs else diag["curve_stable"]
+        status = ("unavailable" if raw is None else "context_unreliable" if not comparable
+                  else measurement if stable else "register_group_unstable")
+        pwm[key] = dict(raw=raw, candidate=candidate, bank_raw=diag["bank_before"],
+                        status=status,
+                        mapping="firmware profile byte; IT8617E function unverified",
+                        bios_profiles=[i for i in range(1, 4)
+                                       if profile_value(i, index) == raw and raw is not None])
+    return dict(
+        schema=SCHEMA, kind=kind,
+        utc=match_text(row.get("utc"), r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|\+00:00)"),
+        monotonic_ns=integer(row.get("monotonic_ns"), 2**64 - 1),
+        elapsed_ms=integer(row.get("elapsed_ms"), 2**53),
+        board=one_of(row.get("board"), ("HP Iris-A8",)), ssid=one_of(row.get("ssid"), ("81B3",)),
+        bios=match_text(row.get("bios"), r"F\.[0-9]{2}"),
+        chip_id=one_of(row.get("chip_id"), ("0x8617",)),
+        kernel=match_text(row.get("kernel"), r"\d{1,2}\.\d{1,3}\.\d{1,4}(?:\+deb[0-9]{1,2}(?:-amd64|-arm64)?)?"),
+        module=match_text(row.get("module"), r"0\.[0-9]{1,2}\.[0-9]{1,2}"),
+        source_sha256=match_text(row.get("source_sha256"), r"[a-f0-9]{64}"),
+        diagnostic=diag,
+        warnings=[warning for warning, present in (
+            ("context_unreliable", not comparable), ("profile_unstable_or_unavailable", not diag["profile_stable"]),
+            ("curve_unstable_or_unavailable", not diag["curve_stable"]),
+            ("experimental_marker_excluded", experimental_excluded),
+            ("rpm_mapping_unverified", True), ("reg_4f_excluded_unverified", True)) if present],
+        errors=[error for error in ERRORS if error in row.get("errors", [])],
+        bios_profile=profile_id, bios_curve=curve_id,
+        fans={str(fan): decode_fan(fan, diag["tach"][str(fan)], context) for fan in FANS},
+        temperatures={f"{i:02x}": dict(raw=regs[f"{i:02x}"], bios_label=f"System temperature{i-0x28}",
+                                      bios_celsius=regs[f"{i:02x}"] if regs[f"{i:02x}"] not in (0, 128) else None,
+                                      physical_source=None, status=measurement)
+                      for i in TEMPS if f"{i:02x}" in regs},
+        voltages={f"{i:02x}": dict(raw=regs[f"{i:02x}"], bios_label=f"VIN{i-0x20}",
+                                  bios_mV=11 * regs[f"{i:02x}"],
+                                  physical_rail=None, status=measurement)
+                  for i in VOLTS if f"{i:02x}" in regs},
+        pwm=pwm, hwmon=clean_hwmon(row.get("hwmon", [])),
+    )
+
+
+def profile_value(profile, index):
+    if index in PROFILE_REGS:
+        return BIOS_PROFILES[profile - 1][PROFILE_REGS.index(index)]
+    return PROFILES[profile - 1][CURVE_REGS.index(index)]
+
+
+def historical_rows(path):
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        for row in csv.DictReader(file):
+            diag = dict(context="legacy_unbracketed", registers={}, curve={}, tach={})
+            values = {key: value for key, value in row.items() if key and value}
+            valid = True
+            try:
+                # The existing validator covers the v0.3.3/0.3.4 ABI.
+                base_fields = {"elapsed_s", "cpu_mC", "noise_label"}
+                parse_snapshot("\n".join(f"{key}={value}" for key, value in values.items()
+                                         if key not in base_fields))
+            except (ValueError, KeyError):
+                valid = False
+            if valid:
+                for source, target in (("bank_raw", "bank_before"), ("reg_4e", "marker_before")):
+                    if source in values:
+                        diag[target] = int(values[source], 16)
+                diag["profile_stable"] = True
+                diag["curve_stable"] = values.get("curve_snapshot_valid") == "yes"
+                for index in PROFILE_REGS:
+                    diag["registers"][f"{index:02x}"] = int(values[register_key(index)], 16)
+                for index in CURVE_REGS:
+                    key = f"curve_{index:02x}"
+                    if key in values:
+                        diag["curve"][f"{index:02x}"] = int(values[key], 16)
+                for fan in (2, 3):
+                    if values.get(f"fan{fan}_sample_valid") == "yes":
+                        diag["tach"][str(fan)] = {
+                            "status": "stable", "historical_count": int(values[f"fan{fan}_count"])}
+            elapsed = match_text(row.get("elapsed_s"), r"[0-9]{1,9}(?:\.[0-9]{1,9})?")
+            tctl = match_text(row.get("cpu_mC"), r"-?\d{1,6}")
+            yield snapshot(dict(
+                kind="historical", elapsed_ms=round(1000 * float(elapsed)) if elapsed else None,
+                module=values.get("version"), diagnostic=diag,
+                hwmon=[dict(driver="k10temp", channel="temp1", label="Tctl", mC=int(tctl))] if tctl else [],
+                errors=[] if valid else ["invalid_interface_data"],
+            ))
+
+
+def safe_meta(raw):
+    return dict(schema=SCHEMA, phase=one_of(raw.get("phase"), PHASES, "unspecified"),
+                status=one_of(raw.get("status"), ("complete", "partial", "interrupted", "running", "blocked")),
+                duration_s=integer(raw.get("duration_s"), 86400),
+                interval_s=integer(raw.get("interval_s"), 3600),
+                utc=match_text(raw.get("utc"), r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|\+00:00)"))
+
+
+def input_meta(path):
+    file = path / "experiment.json"
+    return safe_meta(json.loads(read_text(file))) if path.is_dir() and file.is_file() else safe_meta({})
+
+
+def rows(path):
+    if path.is_dir():
+        path = path / "series.jsonl"
+    if path.suffix.lower() == ".csv":
+        yield from historical_rows(path)
+    elif path.suffix.lower() == ".jsonl":
+        yield from (snapshot(row) for row in raw_series(path))
+    else:
+        yield snapshot(json.loads(read_text(path)))
+
+
+class Metric:
+    def __init__(self):
+        self.values = Counter()
+        self.previous = None
+        self.changes = 0
+
+    def add(self, value):
+        if value is not None:
+            self.values[value] += 1
+            self.changes += self.previous is not None and value != self.previous
+        self.previous = value
+
+    def summary(self):
+        total = sum(self.values.values())
+        low_mid, high_mid = (total - 1) // 2, total // 2
+        running = 0
+        low = None
+        for value in sorted(self.values):
+            running += self.values[value]
+            if low is None and running > low_mid:
+                low = value
+            if running > high_mid:
+                return dict(n=total, min=min(self.values), max=max(self.values),
+                            median=(low + value) / 2, unique=len(self.values), changes=self.changes)
+        return dict(n=0, min=None, max=None, median=None, unique=0, changes=0)
+
+
+class Correlation:
+    def __init__(self):
+        self.n = self.x = self.y = self.xx = self.yy = self.xy = 0
+
+    def add(self, x, y):
+        if x is None or y is None:
+            return
+        self.n += 1
+        self.x += x
+        self.y += y
+        self.xx += x * x
+        self.yy += y * y
+        self.xy += x * y
+
+    def summary(self):
+        variance = (self.n * self.xx - self.x**2) * (self.n * self.yy - self.y**2)
+        r = (self.n * self.xy - self.x * self.y) / math.sqrt(variance) if self.n >= 3 and variance > 0 else None
+        return {"n": self.n, "pearson_r": round(r, 4) if r is not None else None}
+
+
+def safe_mark(raw):
+    return dict(sample=integer(raw.get("sample"), 2**31 - 1, 1),
+                header=one_of(raw.get("header"), HEADERS),
+                source=one_of(raw.get("source"), REFERENCES),
+                rpm=integer(raw.get("rpm"), 100000),
+                verified_input=raw.get("verified_input") is True)
+
+
+def measurements(path):
+    marks = path / "marks.jsonl"
+    if path.is_dir() and marks.is_file():
+        for row in raw_series(marks):
+            mark = safe_mark(row)
+            if mark["sample"] is not None and mark["rpm"] is not None and mark["source"]:
+                yield mark
+
+
+def candidate_count(fan):
+    return fan["raw_count"] if fan["status"] == "stable" and not fan["special"] else None
+
+
+def fingerprint(row):
+    diag = row["diagnostic"]
+    return row["kernel"], row["bios"], row["module"], row["source_sha256"]
+
+
+def metrics_for(row):
+    diag = row["diagnostic"]
+    values = {key: diag[key] for key in ("bank_before", "bank_after", "marker_before", "marker_after")}
+    values["reg_4f"] = None
+    for key, fan in row["fans"].items():
+        values[f"fan{key}_raw"] = fan["raw_count"] if fan["status"] == "stable" else None
+    if diag["context"] in ("consistent", "legacy_unbracketed"):
+        values.update({f"reg_{key}": val for key, val in (diag["curve"] | diag["registers"]).items()
+                       if key not in row["pwm"] or row["pwm"][key]["status"] == "experimental"})
+    tctl = [item["mC"] for item in row["hwmon"] if item["driver"] == "k10temp"
+            and item["label"] == "Tctl" and item["mC"] is not None]
+    values["cpu_tctl_mC"] = tctl[0] if len(tctl) == 1 else None
+    return values
+
+
+def sample_partial(row):
+    return bool(row["errors"] or row["diagnostic"]["context"] != "consistent"
+                or any(fan["status"] != "stable" for fan in row["fans"].values())
+                or not row["diagnostic"]["profile_stable"] or not row["diagnostic"]["curve_stable"]
+                or len(row["temperatures"]) != len(TEMPS) or len(row["voltages"]) != len(VOLTS))
+
+
+def analyze(path):
+    metrics = defaultdict(Metric)
+    correlations = defaultdict(Correlation)
+    statuses = {str(fan): Counter() for fan in FANS}
+    specials = {str(fan): Counter() for fan in FANS}
+    contexts, kinds = Counter(), Counter()
+    versions = set()
+    fan5 = Metric()
+    n = errors = partial = required = cached = 0
+    seen_stamp = None
+    bank = None
+    banks_match = True
+    references = defaultdict(list)
+    for entry in measurements(path):
+        # A run has at most 43,200 timed samples. Ordinary observation has no marks.
+        if entry["sample"] <= 43200:
+            references[entry["sample"]].append(entry)
+    paired = defaultdict(Correlation)
+    verified = defaultdict(Correlation)
+    used = set()
+    conflicts = 0
+    for n, row in enumerate(rows(path), 1):
+        diag = row["diagnostic"]
+        kinds[row["kind"]] += 1
+        versions.add(fingerprint(row))
+        contexts[diag["context"] or "unavailable"] += 1
+        errors += bool(row["errors"])
+        partial += sample_partial(row)
+        sample_stamp = (row["kind"], diag["started_ns"])
+        duplicate = diag["started_ns"] is not None and seen_stamp == sample_stamp
+        seen_stamp = sample_stamp
+        cached += duplicate
+        if duplicate:
+            continue
+        values = metrics_for(row)
+        for key in metrics.keys() | values.keys():
+            metrics[key].add(values.get(key))
+        fan_values = {}
+        for key, fan in row["fans"].items():
+            statuses[key][fan["status"]] += 1
+            if fan["special"]:
+                specials[key][fan["special"]] += 1
+            if fan["above_0x0fff"]:
+                specials[key]["above_0x0fff"] += 1
+            fan_values[key] = candidate_count(fan)
+        for key, count in fan_values.items():
+            partners = {"cpu_tctl_mC": values.get("cpu_tctl_mC")}
+            partners.update({f"reg_{i:02x}": values.get(f"reg_{i:02x}") for i in TEMPS + PWM_CURVE})
+            partners.update({f"fan{other}_raw": fan_values[other] for other in fan_values if other > key})
+            for name, value in partners.items():
+                correlations[f"fan{key}_raw/{name}"].add(count, value)
+        if diag["context"] != "consistent" or diag["marker_before"] != 0x3F or row["errors"]:
+            continue
+        required += 1
+        bank = diag["bank_before"] if bank is None else bank
+        banks_match &= bank == diag["bank_before"]
+        count = fan_values["5"]
+        fan5.add(count)
+        if count is None:
+            continue
+        grouped = defaultdict(set)
+        for measurement in references.get(n, []):
+            spec = (measurement["header"] or "unknown", measurement["source"])
+            grouped[spec].add((measurement["rpm"], measurement["verified_input"]))
+        for spec, readings in grouped.items():
+            if len({rpm for rpm, _ in readings}) != 1:
+                conflicts += 1
+                continue
+            rpm = next(iter(readings))[0]
+            paired[spec].add(count, rpm)
+            used.add(n)
+            # Confirmation needs separate physical input evidence plus scale
+            # agreement. A correlation with an operator observation alone
+            # remains a candidate association.
+            if (spec[0] != "unknown" and any(flag for _, flag in readings)
+                    and rpm > 0 and abs(675000 // count - rpm) * 4 <= rpm):
+                verified[spec].add(count, rpm)
+    stats5 = fan5.summary()
+    comparisons = {f"{header}/{source}": grouped.summary()
+                   for (header, source), grouped in paired.items()}
+    confirmed_headers = {header for (header, _), group in verified.items()
+                         if (score := group.summary()["pearson_r"]) is not None and score <= -0.9}
+    if required < 2 or required + cached != n or not banks_match or len(versions) != 1 or len(kinds) != 1:
+        verdict = "insufficient"
+    elif stats5["unique"] < 2:
+        verdict = "inconclusive"
+    elif len(confirmed_headers) == 1:
+        verdict = "confirmed_in_observed_conditions"
+    else:
+        verdict = "partial_support"
+    return dict(
+        samples=n, cached_samples=cached, partial_samples=partial, error_samples=errors,
+        provenance=dict(kinds), conditions=input_meta(path),
+        builds=[dict(zip(("kernel", "bios", "module", "source_sha256"), entry))
+                for entry in sorted(versions, key=str)],
+        contexts=dict(contexts), metrics={name: metric.summary() for name, metric in sorted(metrics.items())},
+        fan_statuses={i: dict(count) for i, count in statuses.items()},
+        specials={i: dict(count) for i, count in specials.items()},
+        correlations={name: result for name, value in correlations.items()
+                      if (result := value.summary())["n"]},
+        jerome=dict(status=verdict, qualifying_context=required, constant_bank=banks_match if required else None,
+                    fan5_candidates=stats5, independent_samples=len(used), conflicting_independent_samples=conflicts,
+                    independent_comparisons=comparisons,
+                    physical_header=next(iter(confirmed_headers)) if verdict == "confirmed_in_observed_conditions" else None),
+    )
+
+
+def compare(first, second=None, profile=None):
+    lhs = analyze(first)
+    rhs = analyze(second) if second else None
+    if rhs is None:
+        return profile_comparison(lhs, profile)
+    metrics = {}
+    for key in sorted(lhs["metrics"].keys() | rhs["metrics"].keys()):
+        before, after = lhs["metrics"].get(key), rhs["metrics"].get(key)
+        if before != after:
+            metrics[key] = {"first": before, "second": after}
+    return dict(changed_metrics=metrics, conditions=[lhs["conditions"], rhs["conditions"]],
+                builds=[lhs["builds"], rhs["builds"]], contexts=[lhs["contexts"], rhs["contexts"]],
+                specials=[lhs["specials"], rhs["specials"]], provenance=[lhs["provenance"], rhs["provenance"]])
+
+
+def doctor(live, row):
+    efi = Path("/sys/firmware/efi")
+    secure_boot = "unknown" if efi.is_dir() else "efi_unavailable"
+    mokutil = shutil.which("mokutil", path=os.defpath + ":/usr/sbin:/usr/bin")
+    if mokutil:
+        try:
+            result = subprocess.run([mokutil, "--sb-state"], capture_output=True, text=True,
+                                    timeout=3, env={"LC_ALL": "C", "PATH": os.defpath})
+            state = re.search(r"^SecureBoot (enabled|disabled)$", result.stdout, re.MULTILINE)
+            if state:
+                secure_boot = state.group(1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    lock = maybe_text(Path("/sys/kernel/security/lockdown"))
+    lockdown = re.search(r"\[(none|integrity|confidentiality)\]", lock or "")
+    owners = maybe_text(Path("/proc/ioports"))
+    conflict = []
+    for line in (owners or "").splitlines():
+        match = re.match(r"\s*([a-f0-9]+)-([a-f0-9]+) : (.+)", line)
+        if match and int(match[1], 16) <= 0xA36 and int(match[2], 16) >= 0xA35:
+            if re.search(r"\b(?:it87|pnp\w*|acpi|ec)\b", match[3], re.IGNORECASE):
+                conflict.append("overlapping_firmware_or_driver_resource")
+                break
+    it87 = Path("/sys/module/it87").is_dir()
+    if it87:
+        conflict.append("it87_loaded_check_ownership")
+    return dict(
+        board=row["board"], ssid=row["ssid"], device_id_from_board=row["chip_id"],
+        bios=row["bios"], kernel=live.kernel, module=row["module"],
+        source_sha256=row["source_sha256"], secure_boot=secure_boot,
+        lockdown=lockdown.group(1) if lockdown else "unavailable",
+        hwm_ports="0xA35/0xA36", resource_conflict_indicators=conflict,
+        port_owner_visible=bool(owners and "alx_it8617_probe" in owners),
+        python=platform.python_version(), mokutil_available=bool(mokutil),
+        sources=[dict(driver=driver, channel=channel, label=label)
+                 for driver, channel, label, _ in live.temps],
+        schema=SCHEMA if not row["errors"] else None, errors=row["errors"],
+        diagnostic_readable=not row["errors"], context=row["diagnostic"]["context"],
+        ready=bool(row["board"] and not row["errors"] and row["module"] == VERSION and not conflict),
+    )
+
+
+def csv_fields(row):
+    result = {key: row.get(key) for key in ("utc", "monotonic_ns", "elapsed_ms", "kind", "module", "bios")}
+    result.update(metrics_for(row))
+    result["sample_started_ns"] = row["diagnostic"]["started_ns"]
+    result["context"] = row["diagnostic"]["context"]
+    result["bios_profile"] = row["bios_profile"]
+    for key, fan in row["fans"].items():
+        for field in ("high", "low", "raw_count", "status", "special", "arithmetic_rpm"):
+            result[f"fan{key}_{field}"] = fan[field]
+    result["errors"] = ",".join(row["errors"])
+    return result
+
+
+CSV_COLUMNS = tuple(dict.fromkeys((*csv_fields(snapshot({})), *(
+    register_key(i) for i in sorted(set(PROFILE_REGS + TEMPS + VOLTS + CURVE_REGS))))))
+
+
+def write_rows(path, captures):
+    count = incomplete = 0
+    with (path / "series.jsonl").open("x", encoding="utf-8", buffering=1) as stream, \
+         (path / "series.csv").open("x", encoding="utf-8", newline="", buffering=1) as table:
+        writer = csv.DictWriter(table, fieldnames=("sample", *CSV_COLUMNS))
+        writer.writeheader()
+        try:
+            for row in captures:
+                stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
+                count += 1
+                writer.writerow(dict(sample=count, **csv_fields(row)))
+                incomplete += sample_partial(row)
+        except KeyboardInterrupt:
+            return count, "interrupted"
+    return count, "partial" if incomplete or not count else "complete"
+
+
+def timed_samples(live, duration, interval):
+    start = deadline = time.monotonic()
+    while deadline < start + duration:
+        delay = deadline - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        if time.monotonic() >= start + duration:
+            break
+        yield dict(live.capture(), elapsed_ms=round((time.monotonic() - start) * 1000))
+        # Skip missed ticks and leave at least interval seconds between reads.
+        deadline = time.monotonic() + interval
+
+
+SPECIAL_COLUMNS = ("sample", "utc", "fan", "raw_count", "status", "special",
+                   "above_0x0fff", "bank_before", "bank_after", "marker_before",
+                   "marker_after", "fan2_count", "fan3_count", "fan5_count", "cpu_tctl_mC")
+
+
+def write_specials(path, file):
+    writer = csv.DictWriter(file, fieldnames=SPECIAL_COLUMNS)
+    writer.writeheader()
+    for i, row in enumerate(rows(path), 1):
+        diag = row["diagnostic"]
+        counts = {f"fan{key}_count": fan["raw_count"] for key, fan in row["fans"].items()}
+        for key, fan in row["fans"].items():
+            if not (fan["special"] or fan["above_0x0fff"] or fan["status"] != "stable"):
+                continue
+            writer.writerow(dict(
+                sample=i, utc=row["utc"], fan=key,
+                **{field: fan[field] for field in ("raw_count", "status", "special", "above_0x0fff")},
+                **{field: diag[field] for field in ("bank_before", "bank_after", "marker_before", "marker_after")},
+                **counts, cpu_tctl_mC=metrics_for(row)["cpu_tctl_mC"],
+            ))
+
+
+VERDICTS = {
+    "insufficient": ("Недостаточно данных с постоянным контекстом 0x06 и 0x4E=0x3F.",
+                     "Insufficient evidence with a common bank and 0x4E=0x3F throughout."),
+    "inconclusive": ("Результат неопределённый. Изменения пригодного для анализа Fan5 не зарегистрированы.",
+                     "Inconclusive. No variation of an eligible Fan5 count was observed."),
+    "partial_support": ("Частичное подтверждение. Fan5 изменялся при 0x4E=0x3F. "
+                        "Связь с физическими оборотами конкретного вентилятора требует независимого подтверждения.",
+                        "Partial support. The direct Fan5 count changed with 0x4E=0x3F. "
+                        "Its link to a specific fan and physical RPM still needs independent evidence."),
+    "confirmed_in_observed_conditions": (
+        "Подтверждение в проверенных условиях при заявленной независимой идентификации входа. "
+        "Прямые чтения Fan5 согласуются с независимым изменением скорости при 0x4E=0x3F.",
+        "Support in the observed conditions, conditional on the supplied independent input identification. "
+        "Direct Fan5 readings track the independent speed signal at 0x4E=0x3F."),
+}
+
+
+def reports(analysis):
+    j = analysis["jerome"]
+    ru, en = VERDICTS[j["status"]]
+    actual = analysis["provenance"] == {"hardware": analysis["samples"]} and analysis["samples"] > 0
+    provenance = ", ".join(f"{key}={value}" for key, value in analysis["provenance"].items()) or "empty"
+    n = analysis["samples"]
+    condition = analysis["conditions"]
+    state = condition["status"] or "imported"
+    header = j["physical_header"] or "undetermined"
+    instances = analysis["specials"]
+    tables = ["| Fan | Samples with stable raw | Min | Max | Median | Unique | Changes | 0x0000 | 0x0FFF | 0xFFFF | > 0x0FFF |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for fan in FANS:
+        m = analysis["metrics"].get(f"fan{fan}_raw", {})
+        s = instances[str(fan)]
+        fields = [m.get(key) for key in ("n", "min", "max", "median", "unique", "changes")]
+        fields.extend(s.get(key, 0) for key in ("0x0000", "0x0FFF", "0xFFFF", "above_0x0fff"))
+        tables.append(f"| Fan{fan} | " + " | ".join(str(value) if value is not None else "—" for value in fields) + " |")
+    table = "\n".join(tables)
+    statuses = analysis["fan_statuses"]["5"]
+    counts = j["fan5_candidates"]
+    observed_fff = any(group.get("0x0FFF") for group in instances.values())
+    special_finding = (
+        "0x0FFF occurs in the acquired rows; check the channel and consistency flags in specials.csv."
+        if actual and observed_fff else
+        "No 0x0FFF was observed in the acquired rows; the ten earlier hardware records also omit it."
+        if actual else "See the evidence provenance. The ten earlier F.21 hardware rows omit 0x0FFF.")
+    context_metric = analysis["metrics"].get("marker_before", {})
+    marker = (f'{context_metric["min"]:#04x}–{context_metric["max"]:#04x}'
+              if context_metric.get("n") else "unavailable")
+    base = f"{REPOSITORY}/tree/{BASE_COMMIT}"
+    build_lines = "\n".join(
+        "- Kernel {kernel}, BIOS {bios}, module {module}, source SHA-256 {source_sha256}".format(**build)
+        for build in analysis["builds"])
+    no_evidence = "" if actual else "**This input provides no new homogeneous hardware series.**"
+    english = f"""# HP Iris-A8 IT8617E. Passive diagnostic follow-up
+
+HP Iris-A8, SSID 81B3, IT8617E 0x8617, HWM 0xA30. CFAN carries the CPU fan, SFAN is unoccupied and SFAN2 carries the HDD-zone fan, per the operator's board description.
+
+Run status **{state}**, condition **{condition['phase']}**, provenance **{provenance}**. Rows {n}, partial rows {analysis['partial_samples']}, read-error rows {analysis['error_samples']}, cached duplicates {analysis['cached_samples']}.
+
+{no_evidence}
+
+## Setup and POST in F.21 and F.35
+
+The 18 call sites per version read Fan2 0x19/0x0E, Fan3 0x1A/0x0F, Fan5 0x83/0x82, temperature indices 0x29–0x2E, and VIN indices 0x20/0x21/0x22/0x24/0x25/0x26. The built-in table dispatches VIN2 twice. See [all 36 call sites](docs/it8617e-followup/all-calls.csv) and [the static analysis](docs/it8617e-followup/report-en.md).
+
+The resolved 0x4E/0x4F pair uses CMOS ports 0x70/0x71 and two defaults-request markers, 0x77 and 0x88. The checked ITE HWM paths disclosed no Fan6 threshold. The meaning of HWM 0x4E[2:0] remains open. See [access comparison](docs/it8617e-followup/access-comparison.md) and [annotated disassembly](docs/it8617e-followup/annotated-disassembly.md).
+
+Setup HW Monitor rejects 0x0000 and 0xFFFF and displays 164 RPM for 0x0FFF. The direct CPU/System Setup handlers additionally reject 0x0FFF. OEMDXE checks Fan2/Fan3 for 0x0FFF or 0xFFFF. Counter width, electrical meaning and Fan5 POST behaviour remain open. {special_finding}
+
+## Direct observation
+
+{en}
+
+Fan5 attempted/stable/context status counts {json.dumps(statuses, sort_keys=True)}. Eligible Fan5 readings {counts['n']}, distinct counts {counts['unique']}. Observed 0x4E starting range {marker}. Qualifying rows with bracketed 0x4E=0x3F {j['qualifying_context']}. Independent paired samples {j['independent_samples']}. Physical header {header}. The table includes special values retained from unstable reads, with reliability recorded separately.
+
+{table}
+
+## Method and limits
+
+The driver selects individual indices and reads the data port. Each tach attempt reads high, low, high, low, high. Bank candidate 0x06 and marker 0x4E bracket the sample. Firmware/SMM interleaving can escape detection. The archive documents an excluded 0x4F read because model-specific evidence is missing. F.35 is static evidence. CPU Tctl and PWM-byte changes cannot establish physical fan speed or connector mapping. Identifying a header requires independent measurement or board-level evidence. PWM control/curve bytes do not establish instantaneous duty. See [method and format](docs/diagnostic-protocol.md).
+
+{build_lines or 'Build identity unavailable in this input.'}
+
+[Repository base revision]({base}). The matching source, when available, is in source/ with its SHA-256. Full data and calculations are in series.jsonl, analysis.json and specials.csv.
+"""
+    russian = f"""# IT8617E. Пассивное исследование HP Iris-A8
+
+Статус **{state}**, условия **{condition['phase']}**, происхождение **{provenance}**. Строк {n}, неполных {analysis['partial_samples']}, с ошибками {analysis['error_samples']}, повторов кеша {analysis['cached_samples']}.
+
+{ru}
+
+Пригодных измерений Fan5 {counts['n']}, уникальных {counts['unique']}. Начальные значения 0x4E в диапазоне {marker}. Сопоставленных независимых измерений {j['independent_samples']}. Физический разъём {header}.
+
+{table}
+
+0x0FFF формально соответствует 164 RPM на общей странице Setup, N/A в прямом CPU/System Setup и совпадению с ошибочным кодом OEMDXE для Fan2/Fan3. Частоты в таблице включают исходные значения нестабильных выборок. Достоверность и контекст каждой строки сохранены в specials.csv и series.jsonl.
+
+Высокий и младший байты сравнивались в двух парах с контрольным чтением старшего байта. Смена банка или 0x4E между проверками могла остаться невидимой. Назначение 0x4E[2:0], ширина счётчика, электрический смысл специальных кодов и мгновенный PWM остаются открытыми. 0x4F исключён до появления доказательств безопасности для этой модели. Температурная корреляция даёт ориентир для проверки, а привязку разъёма требует независимое измерение. См. [протокол](docs/diagnostic-protocol.md).
+
+{build_lines}
+"""
+    draft = f"""Hi Jérôme,
+
+I traced the 18 Setup helper call sites in each BIOS. The paired 0x4E and 0x4F accesses I found use CMOS for a defaults request. I did not find a Fan6 threshold in the resolved ITE HWM paths. The two Setup speed paths also disagree on 0x0FFF: HW Monitor displays 164 RPM, while the direct CPU/System paths show N/A.
+
+{en if actual else "The current input does not establish a new hardware result. The direct Fan5 check is ready for passive collection on the Iris-A8."}
+
+The attached report includes the disassembly, the ten earlier F.21 rows, the provenance of the new input and the raw counts behind the analysis. The function of 0x4E[2:0] remains open.
+
+Best,
+"""
+    return {"report-en.md": english, "report-ru.md": russian, "reply-draft-en.md": draft}
+
+
+EXPORT_STATIC = (
+    "docs/bios-evidence.md", "docs/diagnostic-protocol.md",
+    *(str(FOLLOWUP / file) for file in (
+        "report-en.md", "experiment.md", "driver-audit.md", "hardware-evidence.md", HISTORY,
+        "all-calls.csv", "unique-registers.md", "access-comparison.md",
+        "annotated-disassembly.md", "open-questions.md",
+    )),
+)
+
+
+def historical_path():
+    path = ROOT / FOLLOWUP / HISTORY
+    return path if path.is_file() else None
+
+
+def input_stamp(path):
+    files = ("experiment.json", "series.jsonl", "marks.jsonl", "initial.json", "final.json")
+    result = []
+    for file in ((path / name for name in files) if path.is_dir() else (path,)):
+        try:
+            stat = file.stat()
+            result.append((stat.st_ino, stat.st_mtime_ns, stat.st_size))
+        except FileNotFoundError:
+            result.append(None)
+    if input_meta(path)["status"] == "running":
+        raise ValueError("The observation is still running")
+    return result
+
+
+def write_reports(path, output, analysis=None):
+    stamp = input_stamp(path)
+    analysis = analyze(path) if analysis is None else analysis
+    result = reports(analysis)
+    result["analysis.json"] = json_text(analysis)
+    result["comparison-profiles.json"] = json_text(profile_comparison(analysis))
+    historical = historical_path()
+    if historical:
+        result["comparison-historical.json"] = json_text(compare(path, historical))
+    fd, temp = tempfile.mkstemp(dir=output, prefix=".specials-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as file:
+            write_specials(path, file)
+        if stamp != input_stamp(path):
+            raise ValueError("The observation changed while creating the report")
+        for name, content in result.items():
+            atomic_write(output / name, content)
+        os.replace(temp, output / "specials.csv")
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def profile_comparison(analysis, profile=None):
+    ids = range(1, 4) if profile is None else (profile,)
+    return {str(i): {f"{reg:02x}": {"expected": profile_value(i, reg),
+                                   "observed": analysis["metrics"].get(f"reg_{reg:02x}")}
+                     for reg in sorted(set(PROFILE_REGS) | set(CURVE_REGS))} for i in ids}
+
+
+def write_bundle(path, output, analysis=None):
+    stamp = input_stamp(path)
+    analysis = analyze(path) if analysis is None else analysis
+    release_hashes = {build["source_sha256"] for build in analysis["builds"] if build["source_sha256"]}
+    fd, name = tempfile.mkstemp(dir=output.parent, prefix=".bundle-")
+    os.close(fd)
+    temp = Path(name)
+    hash_rows = []
+    try:
+        with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            def put(relative, data):
+                if isinstance(data, str):
+                    data = data.encode("utf-8")
+                archive.writestr(relative, data)
+                hash_rows.append((relative, hashlib.sha256(data).hexdigest()))
+
+            def put_stream(relative, lines):
+                digest = hashlib.sha256()
+                with archive.open(relative, "w") as member:
+                    for line in lines:
+                        chunk = line.encode("utf-8")
+                        member.write(chunk)
+                        digest.update(chunk)
+                hash_rows.append((relative, digest.hexdigest()))
+
+            for file in EXPORT_STATIC:
+                # Installed package files are selected by name, never from experiment input.
+                put(file, (ROOT / file).read_bytes())
+            for file, value in reports(analysis).items():
+                put(file, value)
+            put("experiment.json", json_text(input_meta(path)))
+            put("analysis.json", json_text(analysis))
+            put("comparison-profiles.json", json_text(profile_comparison(analysis)))
+            if historical := historical_path():
+                put("comparison-historical.json", json_text(compare(path, historical)))
+            put_stream("series.jsonl", (json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+                                        for row in rows(path)))
+            put_stream("independent-rpm.jsonl", (json.dumps(mark) + "\n" for mark in measurements(path)))
+            # Stage CSV on disk so large special-value series do not occupy RAM.
+            with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", newline="") as table:
+                write_specials(path, table)
+                table.seek(0)
+                put_stream("specials.csv", table)
+            if path.is_dir():
+                for file in ("initial.json", "final.json"):
+                    if (path / file).is_file():
+                        put(file, json_text(snapshot(json.loads(read_text(path / file)))))
+            source = ROOT / "alx_it8617_probe.c"
+            matched = []
+            if source.is_file():
+                body = source.read_bytes()
+                if (digest := hashlib.sha256(body).hexdigest()) in release_hashes:
+                    put("source/alx_it8617_probe.c", body)
+                    put("source/Makefile", (ROOT / "Makefile").read_bytes())
+                    matched.append(digest)
+            put("source/revision.json", json_text(dict(
+                base_revision=f"{REPOSITORY}/tree/{BASE_COMMIT}", built_source_sha256=sorted(release_hashes),
+                included_source_sha256=matched, cli_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            )))
+            archive.writestr("SHA256SUMS", "".join(f"{digest}  {file}\n" for file, digest in sorted(hash_rows)))
+        if stamp != input_stamp(path):
+            raise ValueError("The observation changed while creating the archive")
+        os.replace(temp, output)
+    finally:
+        temp.unlink(missing_ok=True)
+    return output
+
+
+def seconds(value):
+    match = re.fullmatch(r"([0-9]{1,6})([smh]?)", value)
+    if not match:
+        raise argparse.ArgumentTypeError("Use integer seconds or an s/m/h suffix")
+    return int(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600}[match[2]]
+
+
+def observation(args, live, full=False):
+    path = args.output or Path("it8617-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    path.mkdir(mode=0o700)
+    owner = int(match_text(os.environ.get("SUDO_UID"), r"[1-9]\d{0,8}") or 0)
+    group = int(match_text(os.environ.get("SUDO_GID"), r"\d{1,9}") or 0)
+    try:
+        meta = dict(phase=args.phase, status="running", duration_s=args.duration,
+                    interval_s=args.interval, utc=utc())
+        atomic_write(path / "experiment.json", json_text(safe_meta(meta)))
+        metadata = {}
+        blocked = False
+        interrupted = False
+        if full:
+            initial = live.capture()
+            check = doctor(live, initial)
+            atomic_write(path / "doctor.json", json_text(check))
+            atomic_write(path / "initial.json", json_text(initial))
+            blocked = not check["ready"]
+            if not blocked:
+                try:
+                    time.sleep(args.interval)
+                except KeyboardInterrupt:
+                    interrupted = True
+        captures = iter(()) if blocked or interrupted else timed_samples(live, args.duration, args.interval)
+        count, status = write_rows(path, captures)
+        if interrupted:
+            status = "interrupted"
+        if full and status != "interrupted" and not blocked:
+            try:
+                time.sleep(args.interval)
+                end = live.capture()
+                atomic_write(path / "final.json", json_text(end))
+                if sample_partial(initial) or sample_partial(end):
+                    status = "partial"
+            except KeyboardInterrupt:
+                status = "interrupted"
+        meta["status"] = "blocked" if blocked else status
+        atomic_write(path / "experiment.json", json_text(safe_meta(meta)))
+        if full:
+            analysis = analyze(path)
+            write_reports(path, path, analysis)
+            metadata["archive"] = str(write_bundle(path, path / "IT8617E-followup.zip", analysis))
+        print(json_text(dict(directory=str(path), status=meta["status"], samples=count, **metadata)), end="")
+        return 0 if meta["status"] == "complete" else 130 if meta["status"] == "interrupted" else 2
+    finally:
+        meta_file = path / "experiment.json"
+        if meta_file.is_file() and input_meta(path)["status"] == "running":
+            atomic_write(meta_file, json_text(safe_meta(dict(meta, status="partial"))))
+        if hasattr(os, "geteuid") and os.geteuid() == 0 and owner:
+            for file in path.iterdir():
+                os.chown(file, owner, group, follow_symlinks=False)
+            os.chown(path, owner, group, follow_symlinks=False)
+
+
+def add_mark(args):
+    if args.sample < 1:
+        raise ValueError("Sample number must be positive")
+    if args.rpm is not None and (not args.source or integer(args.rpm, 100000) is None):
+        raise ValueError("RPM requires an accepted independent source and a value from 0 to 100000")
+    if args.verified_input and (args.rpm is None or args.header in (None, "unknown")):
+        raise ValueError("Verified input requires an independent RPM measurement and a known header")
+    # One-based row number makes offline synchronization explicit.
+    if not any(i == args.sample for i, _ in enumerate(rows(args.input), 1)):
+        raise ValueError("Sample is not present in the series")
+    with (args.input / "marks.jsonl").open("a", encoding="utf-8") as file:
+        file.write(json.dumps({**safe_mark(vars(args)), "note": args.note}) + "\n")
+
+
+def as_text(row):
+    print(f"{row['utc']} | {row['board'] or 'board unavailable'} | BIOS {row['bios']} | module {row['module']}")
+    diag = row["diagnostic"]
+    print(f"Context {diag['context']}, 0x06 {diag['bank_before']} → {diag['bank_after']}, "
+          f"0x4E {diag['marker_before']} → {diag['marker_after']}, 0x4F {diag['reg_4f_status']}")
+    for key, fan in row["fans"].items():
+        count = "—" if fan["raw_count"] is None else f"{fan['raw_count']:#06x}"
+        print(f"Fan{key} {count} [{fan['status']}] arithmetic RPM {fan['arithmetic_rpm']}")
+    for name, fields in (("T", row["temperatures"]), ("VIN", row["voltages"]), ("PWM", row["pwm"])):
+        print(name, " ".join(f"0x{key}={item['raw']:#04x}" for key, item in fields.items() if item["raw"] is not None))
+    for item in row["hwmon"]:
+        print(f"{item['driver']} {item['label'] or item['channel']} {item['mC']} m°C")
+    if row["errors"]:
+        print("Read errors", ", ".join(row["errors"]))
+
+
+def parser():
+    root = argparse.ArgumentParser(description=__doc__)
+    root.add_argument("--version", action="version", version=VERSION)
+    sub = root.add_subparsers(dest="cmd", required=True)
+    for cmd in ("doctor", "info", "status", "fans", "temperatures", "voltages", "pwm"):
+        sub.add_parser(cmd)
+    single = sub.add_parser("snapshot")
+    single.add_argument("--format", choices=("json", "text"), default="json")
+    single.add_argument("--output", type=Path)
+    for cmd in ("observe", "collect-all"):
+        observe = sub.add_parser(cmd)
+        observe.add_argument("--duration", default=1200, type=seconds)
+        observe.add_argument("--interval", default=5, type=seconds)
+        observe.add_argument("--phase", choices=PHASES, default="unspecified")
+        observe.add_argument("--output", type=Path, help="New experiment directory")
+    for cmd in ("analyze", "compare", "report", "bundle", "mark"):
+        offline = sub.add_parser(cmd)
+        offline.add_argument("--input", type=Path, required=True)
+        if cmd in ("report", "bundle"):
+            offline.add_argument("--output", type=Path)
+        elif cmd == "compare":
+            group = offline.add_mutually_exclusive_group()
+            group.add_argument("--against", type=Path)
+            group.add_argument("--profile", type=int, choices=(1, 2, 3))
+        elif cmd == "mark":
+            offline.add_argument("--sample", type=int, required=True)
+            offline.add_argument("--note", default="", help="Local note, omitted from the archive")
+            offline.add_argument("--rpm", type=int)
+            offline.add_argument("--header", choices=HEADERS)
+            offline.add_argument("--source", choices=REFERENCES)
+            offline.add_argument("--verified-input", action="store_true",
+                                 help="Attest independently established electrical/physical Fan5 input association")
+    return root
+
+
+def main(argv=None):
+    cli = parser()
+    args = cli.parse_args(argv)
+    try:
+        if args.cmd == "analyze":
+            print(json_text(analyze(args.input)), end="")
+        elif args.cmd == "compare":
+            print(json_text(compare(args.input, args.against, args.profile)), end="")
+        elif args.cmd == "mark":
+            add_mark(args)
+        elif args.cmd in ("report", "bundle"):
+            default = args.input if args.input.is_dir() else args.input.parent
+            if args.cmd == "report":
+                output = args.output or default
+                output.mkdir(parents=True, exist_ok=True)
+                write_reports(args.input, output)
+                print(output.resolve())
+            else:
+                output = args.output or (default / "IT8617E-followup.zip")
+                if output.resolve() == args.input.resolve():
+                    raise ValueError("Archive output must differ from its input")
+                print(write_bundle(args.input, output).resolve())
+        elif args.cmd in ("observe", "collect-all"):
+            if not 2 <= args.interval <= 3600 or not args.interval <= args.duration <= 86400:
+                cli.error("Use a 2s–1h interval and an interval–24h duration")
+            return observation(args, Live(), args.cmd == "collect-all")
+        else:
+            live = Live()
+            row = live.capture()
+            if args.cmd in ("doctor", "info", "status"):
+                check = doctor(live, row)
+                print(json_text(check), end="")
+                return 0 if check["ready"] else 2
+            if args.cmd == "snapshot":
+                if args.output:
+                    if args.format != "json":
+                        cli.error("Use JSON for snapshot output files")
+                    atomic_write(args.output, json_text(row))
+                if args.format == "text":
+                    as_text(row)
+                elif not args.output:
+                    print(json_text(row), end="")
+            else:
+                print(json_text({"context": row["diagnostic"]["context"], "errors": row["errors"],
+                                 args.cmd: row[args.cmd], **(
+                                     {"independent_hwmon": row["hwmon"]} if args.cmd == "temperatures" else {})}), end="")
+            return 2 if row["errors"] else 0
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"it8617-diag: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

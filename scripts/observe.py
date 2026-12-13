@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only observation of v0.3.3/v0.3.4 hardware snapshots and k10temp.
+"""Read-only observation of legacy hardware snapshots and k10temp.
 
 Does not load modules, generate load, write sysfs, or change fan control.
 Outputs CSV to stdout; errors and thermal stop messages go to stderr.
@@ -80,9 +80,9 @@ def parse_snapshot(text):
         "mode": "hardware_readonly",
         "hardware_writes": "disabled", "bench_enabled": "no",
     }
-    if values.get("version") not in ("0.3.3", "0.3.4") or any(
+    if values.get("version") not in ("0.3.3", "0.3.4", "0.4.0") or any(
             values.get(k) != v for k, v in expected.items()):
-        raise ValueError("Expected v0.3.3/v0.3.4 read-only hardware mode")
+        raise ValueError("Expected a supported read-only hardware mode")
     if values.get("snapshot_valid") != "yes":
         raise ValueError("Controller snapshot is not valid")
     if values.get("bank_raw") is None or int(values["bank_raw"], 16) & 0x60:
@@ -105,7 +105,7 @@ def parse_snapshot(text):
             raise ValueError("Unexpected BIOS RPM result")
         if not valid and fan + "_bios_rpm" in values:
             raise ValueError("Unexpected RPM for invalid count")
-    if values['version'] == '0.3.4':
+    if values['version'] in ('0.3.4', '0.4.0'):
         validate_curve(values)
     return values
 

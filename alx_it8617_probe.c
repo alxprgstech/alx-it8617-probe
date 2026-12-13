@@ -13,16 +13,20 @@
 #include <linux/mutex.h>
 #include <linux/workqueue.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 
 #define DRV "alx_it8617_probe"
+#define VERSION "0.4.0"
+#ifndef ALX_SOURCE_SHA256
+#define ALX_SOURCE_SHA256 "unavailable"
+#endif
 #define IDX 0x0a35
 #define DAT 0x0a36
 #define REG_BANK 0x06
 #define BANK_MASK 0x60
-#define REG_MAIN_CTRL 0x13
-#define REG_FAN_CTRL 0x14
-#define REG_PWM2_CTRL 0x16
-#define REG_PWM2_DUTY 0x6b
+#define REG_MARKER 0x4e
+#define SAMPLE_NS NSEC_PER_SEC
+#define TACH_TRIES 3
 #define AUTO_BIT 0x80
 #define WATCHDOG_MS 100
 #define HEARTBEAT_MS 600
@@ -87,29 +91,6 @@ static u8 hw_read(u8 reg)
 {
     outb(reg, IDX);
     return inb(DAT);
-}
-
-static bool hw_bank_zero(void)
-{
-    return !(hw_read(REG_BANK) & BANK_MASK);
-}
-
-/* Bound the number of reads. A changing high byte invalidates this sample. */
-static bool hw_tach(u8 low, u8 high, u16 *count)
-{
-    u8 h1, h2, l;
-    int i;
-
-    for (i = 0; i < 3; i++) {
-        h1 = hw_read(high);
-        l = hw_read(low);
-        h2 = hw_read(high);
-        if (h1 == h2) {
-            *count = ((u16)h1 << 8) | l;
-            return true;
-        }
-    }
-    return false;
 }
 
 static int sim_read(struct pwm_state *state, bool restoring)
@@ -261,17 +242,6 @@ static const u8 bios_profiles[][ARRAY_SIZE(profile_regs)] = {
     { 0x00, 0x60, 0xc0, 0x00, 0x90, 0x80, 0x80, 0x91, 0x84 },
 };
 
-static bool read_profile(u8 *values)
-{
-    size_t i;
-
-    if (!hw_bank_zero())
-        return false;
-    for (i = 0; i < ARRAY_SIZE(profile_regs); i++)
-        values[i] = hw_read(profile_regs[i]);
-    return hw_bank_zero();
-}
-
 static unsigned int identify_profile(const u8 *values)
 {
     size_t i;
@@ -307,66 +277,198 @@ static const u8 bios_curves[][ARRAY_SIZE(curve_regs)] = {
       0x00, 0x2a, 0x32, 0x84, 0x78, 0x02, 0x0f },
 };
 
-static bool read_curve(u8 *values)
+/* F.21/F.35 sensor reads and existing firmware profile reads only. */
+static const u8 sensor_regs[] = {
+    0x20, 0x21, 0x22, 0x24, 0x25, 0x26,
+    0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e,
+};
+static const struct {
+    u8 channel, high, low;
+} tach_regs[] = {
+    { 2, 0x19, 0x0e }, { 3, 0x1a, 0x0f }, { 5, 0x83, 0x82 },
+};
+
+struct tach_sample {
+    u8 reads[TACH_TRIES][5];
+    unsigned int attempts;
+    bool stable;
+    u16 count;
+};
+
+static struct diagnosis {
+    u64 started_ns, ended_ns;
+    u8 bank_before, bank_after, marker_before, marker_after;
+    bool bank_changed, marker_changed, marker_started, marker_ended, profile_read;
+    bool profile_stable, curve_read, curve_stable, sensors_read;
+    u8 profile[ARRAY_SIZE(profile_regs)], curve[ARRAY_SIZE(curve_regs)];
+    u8 sensors[ARRAY_SIZE(sensor_regs)];
+    struct tach_sample tach[ARRAY_SIZE(tach_regs)];
+} diagnosis;
+
+static bool check_bank(struct diagnosis *s)
+{
+    s->bank_after = hw_read(REG_BANK);
+    s->bank_changed |= s->bank_after != s->bank_before;
+    return !s->bank_changed;
+}
+
+static void check_marker(struct diagnosis *s)
+{
+    s->marker_after = hw_read(REG_MARKER);
+    s->marker_ended = true;
+    s->marker_changed |= s->marker_after != s->marker_before;
+}
+
+/* Setup uses selector zero. The other deliberately sampled state is
+ * the exact marker in the existing F.21 series and the Fan5 experiment.
+ */
+static bool experimental_context(struct diagnosis *s)
+{
+    check_marker(s);
+    return !s->marker_changed &&
+           (s->marker_before == 0x3f || !(s->marker_before & 0x07)) &&
+           check_bank(s);
+}
+
+/* Preserve the BIOS high/low order. Require overlapping high/low
+ * pairs to agree, with a final high guard. This assumes no latch and
+ * cannot detect an intervening change that returns to the same value.
+ */
+static void hw_tach(struct diagnosis *s, size_t i)
+{
+    struct tach_sample *t = &s->tach[i];
+    u8 high = tach_regs[i].high, low = tach_regs[i].low;
+    u8 *r;
+
+    while (t->attempts < TACH_TRIES) {
+        r = t->reads[t->attempts++];
+        r[0] = hw_read(high);
+        r[1] = hw_read(low);
+        r[2] = hw_read(high);
+        r[3] = hw_read(low);
+        r[4] = hw_read(high);
+        t->count = ((u16)r[0] << 8) | r[1];
+        if (!check_bank(s))
+            return;
+        if (r[0] == r[2] && r[2] == r[4] && r[1] == r[3]) {
+            t->stable = true;
+            return;
+        }
+    }
+}
+
+static void read_regs(const u8 *regs, u8 *values, size_t len)
 {
     size_t i;
 
-    if (!hw_bank_zero())
-        return false;
-    for (i = 0; i < ARRAY_SIZE(curve_regs); i++)
-        values[i] = hw_read(curve_regs[i]);
-    return hw_bank_zero();
+    for (i = 0; i < len; i++)
+        values[i] = hw_read(regs[i]);
+}
+
+static const char *context_status(const struct diagnosis *s)
+{
+    if (s->bank_changed)
+        return "bank_changed";
+    if (s->bank_before & BANK_MASK)
+        return "bank_unsupported";
+    if (s->marker_changed)
+        return "marker_changed";
+    return "consistent";
+}
+
+/* Hold probe_lock. Both ABIs share one on-demand, bounded-rate sample. */
+static const struct diagnosis *get_diagnosis(void)
+{
+    struct diagnosis *s = &diagnosis;
+    u8 profile_second[ARRAY_SIZE(profile_regs)];
+    u8 curve_second[ARRAY_SIZE(curve_regs)];
+    u64 now = ktime_get_ns();
+    size_t i;
+
+    if (s->ended_ns && now - s->ended_ns < SAMPLE_NS)
+        return s;
+
+    memset(s, 0, sizeof(*s));
+    s->started_ns = now;
+    s->bank_before = hw_read(REG_BANK);
+    if (s->bank_before & BANK_MASK)
+        goto done;
+    s->marker_before = hw_read(REG_MARKER);
+    s->marker_started = true;
+    if (!check_bank(s))
+        goto done;
+    read_regs(profile_regs, s->profile, ARRAY_SIZE(profile_regs));
+    s->profile_read = true;
+    for (i = 0; i < ARRAY_SIZE(tach_regs); i++) {
+        if (!check_bank(s))
+            goto done;
+        if (tach_regs[i].channel == 5 && !experimental_context(s))
+            continue;
+        hw_tach(s, i);
+    }
+    if (!check_bank(s))
+        goto done;
+    read_regs(curve_regs, s->curve, ARRAY_SIZE(curve_regs));
+    s->curve_read = true;
+    if (!check_bank(s))
+        goto done;
+    read_regs(curve_regs, curve_second, ARRAY_SIZE(curve_regs));
+    s->curve_stable = !memcmp(s->curve, curve_second, sizeof(s->curve));
+    if (!check_bank(s))
+        goto done;
+    read_regs(profile_regs, profile_second, ARRAY_SIZE(profile_regs));
+    s->profile_stable = !memcmp(s->profile, profile_second, sizeof(s->profile));
+    if (!check_bank(s))
+        goto done;
+    if (experimental_context(s)) {
+        read_regs(sensor_regs, s->sensors, ARRAY_SIZE(sensor_regs));
+        s->sensors_read = true;
+    }
+    if (check_bank(s))
+        check_marker(s);
+done:
+    check_bank(s);
+    s->ended_ns = ktime_get_ns();
+    return s;
 }
 
 static ssize_t hardware_snapshot(char *buf)
 {
-    u8 bank = hw_read(REG_BANK), marker_4e = 0;
-    u8 values[ARRAY_SIZE(profile_regs)], second[ARRAY_SIZE(profile_regs)];
-    u8 curve[ARRAY_SIZE(curve_regs)], curve_second[ARRAY_SIZE(curve_regs)];
-    u16 t2 = 0, t3 = 0;
-    bool valid = false, v2 = false, v3 = false, rpm2, rpm3;
+    const struct diagnosis *s = get_diagnosis();
+    const u8 *values = s->profile, *curve = s->curve;
+    bool valid = s->profile_stable && !s->bank_changed && s->marker_ended &&
+                 !s->marker_changed;
+    bool v2 = s->tach[0].stable, v3 = s->tach[1].stable, rpm2, rpm3;
+    u16 t2 = v2 ? s->tach[0].count : 0, t3 = v3 ? s->tach[1].count : 0;
     bool curve_valid = false, curve_matches = false;
     unsigned int profile = 0;
     ssize_t n;
     size_t i;
 
-    if (!(bank & BANK_MASK)) {
-        marker_4e = hw_read(0x4e);
-        if (read_profile(values)) {
-            v2 = hw_tach(0x0e, 0x19, &t2);
-            v3 = hw_tach(0x0f, 0x1a, &t3);
-            curve_valid = read_curve(curve) && read_curve(curve_second) &&
-                          !memcmp(curve, curve_second, sizeof(curve));
-            valid = read_profile(second) &&
-                    !memcmp(values, second, sizeof(values)) &&
-                    hw_bank_zero() && hw_read(0x4e) == marker_4e &&
-                    hw_read(REG_BANK) == bank;
-        }
-    }
     if (valid) {
         profile = identify_profile(values);
         /* The two overlapping bytes must agree with the base snapshot. */
-        curve_valid = curve_valid && curve[3] == values[7] &&
+        curve_valid = s->curve_stable && curve[3] == values[7] &&
                       curve[10] == values[8];
         curve_matches = curve_valid && profile &&
-                        !memcmp(curve, bios_curves[profile - 1], sizeof(curve));
+                        !memcmp(curve, bios_curves[profile - 1], sizeof(s->curve));
     }
 
     n = sysfs_emit(buf,
-        "version=0.3.4\nmode=hardware_readonly\n"
+        "version=" VERSION "\nmode=hardware_readonly\n"
         "hardware_writes=disabled\nbench_enabled=no\n"
         "register_map=experimental\nbank_raw=0x%02x\n"
         "snapshot_valid=%s\nprofile_matches=%s\n"
         "hardware_control=unavailable\n"
         "control_blockers=channel,polarity,mode_semantics,ownership,independent_cooling\n",
-        bank, valid ? "yes" : "no", profile == 1 ? "yes" : "no");
+        s->bank_before, valid ? "yes" : "no", profile == 1 ? "yes" : "no");
     if (!valid)
         return n;
 
     n += sysfs_emit_at(buf, n,
         "bios_profile=%u\nreg_4e=0x%02x\n"
         "curve_snapshot_valid=%s\ncurve_matches_bios=%s\n",
-        profile, marker_4e, curve_valid ? "yes" : "no",
+        profile, s->marker_before, curve_valid ? "yes" : "no",
         curve_matches ? "yes" : "no");
     for (i = 0; i < ARRAY_SIZE(profile_regs); i++)
         n += sysfs_emit_at(buf, n, "reg_%02x=0x%02x\n",
@@ -391,6 +493,58 @@ static ssize_t hardware_snapshot(char *buf)
     return n;
 }
 
+static ssize_t diagnostic_show(struct kobject *kobj,
+                               struct kobj_attribute *attr, char *buf)
+{
+    const struct diagnosis *s;
+    ssize_t n;
+    size_t i, j;
+
+    mutex_lock(&probe_lock);
+    s = get_diagnosis();
+    n = sysfs_emit(buf,
+        "schema=1\nversion=" VERSION "\nsource_sha256=" ALX_SOURCE_SHA256 "\n"
+        "mode=hardware_readonly\nstarted_ns=%llu\nended_ns=%llu\n"
+        "context=%s\nbank_before=0x%02x\nbank_after=0x%02x\n"
+        "reg_4f_status=excluded_unverified\nprofile_stable=%u\ncurve_stable=%u\n",
+        s->started_ns, s->ended_ns, context_status(s),
+        s->bank_before, s->bank_after, s->profile_stable,
+        s->curve_stable && s->curve[3] == s->profile[7] &&
+        s->curve[10] == s->profile[8]);
+    if (s->marker_started)
+        n += sysfs_emit_at(buf, n, "marker_before=0x%02x\n", s->marker_before);
+    if (s->marker_ended)
+        n += sysfs_emit_at(buf, n, "marker_after=0x%02x\n", s->marker_after);
+    if (s->profile_read)
+        for (i = 0; i < ARRAY_SIZE(profile_regs); i++)
+            n += sysfs_emit_at(buf, n, "reg_%02x=0x%02x\n",
+                               profile_regs[i], s->profile[i]);
+    if (s->curve_read)
+        for (i = 0; i < ARRAY_SIZE(curve_regs); i++)
+            n += sysfs_emit_at(buf, n, "curve_%02x=0x%02x\n",
+                               curve_regs[i], s->curve[i]);
+    if (s->sensors_read)
+        for (i = 0; i < ARRAY_SIZE(sensor_regs); i++)
+            n += sysfs_emit_at(buf, n, "reg_%02x=0x%02x\n",
+                               sensor_regs[i], s->sensors[i]);
+    for (i = 0; i < ARRAY_SIZE(tach_regs); i++) {
+        const struct tach_sample *t = &s->tach[i];
+        unsigned int ch = tach_regs[i].channel;
+
+        n += sysfs_emit_at(buf, n, "fan%u_status=%s\n", ch,
+                           !t->attempts ? "unavailable" :
+                           t->stable ? "stable" : "unstable");
+        for (j = 0; j < t->attempts; j++) {
+            const u8 *r = t->reads[j];
+
+            n += sysfs_emit_at(buf, n, "fan%u_try%zu=%02x,%02x,%02x,%02x,%02x\n",
+                               ch, j + 1, r[0], r[1], r[2], r[3], r[4]);
+        }
+    }
+    mutex_unlock(&probe_lock);
+    return n;
+}
+
 static ssize_t snapshot_show(struct kobject *kobj,
                              struct kobj_attribute *attr, char *buf)
 {
@@ -401,7 +555,7 @@ static ssize_t snapshot_show(struct kobject *kobj,
         ret = hardware_snapshot(buf);
     } else {
         ret = sysfs_emit(buf,
-            "version=0.3.4\nmode=simulation_only\nhardware_writes=disabled\n"
+            "version=" VERSION "\nmode=simulation_only\nhardware_writes=disabled\n"
             "bench_enabled=yes\nactive=%s\nsensor_valid=%s\n"
             "temperature_mC=%d\nsim_ctrl=0x%02x\nsim_duty=0x%02x\n"
             "sim_bank=%u\nsaved_ctrl=0x%02x\nsaved_duty=0x%02x\n"
@@ -480,6 +634,8 @@ static ssize_t test_store(struct kobject *kobj,
 
 static struct kobj_attribute snapshot_attr =
     __ATTR(snapshot, 0400, snapshot_show, NULL);
+static struct kobj_attribute diagnostic_attr =
+    __ATTR(diagnostic, 0400, diagnostic_show, NULL);
 static struct kobj_attribute test_attr =
     __ATTR(test, 0200, NULL, test_store);
 
@@ -512,12 +668,11 @@ static int __init probe_init(void)
     err = sysfs_create_file(probe_kobj, &snapshot_attr.attr);
     if (err)
         goto put_kobj;
-    if (bench_only) {
-        err = sysfs_create_file(probe_kobj, &test_attr.attr);
-        if (err) {
-            sysfs_remove_file(probe_kobj, &snapshot_attr.attr);
-            goto put_kobj;
-        }
+    err = sysfs_create_file(probe_kobj, bench_only ? &test_attr.attr :
+                                                    &diagnostic_attr.attr);
+    if (err) {
+        sysfs_remove_file(probe_kobj, &snapshot_attr.attr);
+        goto put_kobj;
     }
     pr_info(DRV ": loaded; bench_only=%u; hardware_writes=disabled\n", bench_only);
     return 0;
@@ -532,8 +687,8 @@ release_ports:
 
 static void __exit probe_exit(void)
 {
-    if (bench_only)
-        sysfs_remove_file(probe_kobj, &test_attr.attr);
+    sysfs_remove_file(probe_kobj, bench_only ? &test_attr.attr :
+                                              &diagnostic_attr.attr);
     sysfs_remove_file(probe_kobj, &snapshot_attr.attr);
     mutex_lock(&probe_lock);
     finish_locked("module_unload");
@@ -549,4 +704,5 @@ module_init(probe_init);
 module_exit(probe_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("ALX IT8617 read-only diagnostics and isolated watchdog");
-MODULE_VERSION("0.3.4");
+MODULE_VERSION(VERSION);
+MODULE_INFO(source_sha256, ALX_SOURCE_SHA256);
