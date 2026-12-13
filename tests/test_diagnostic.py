@@ -8,7 +8,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 
@@ -21,13 +21,22 @@ diag = importlib.util.module_from_spec(spec)
 loader.exec_module(diag)
 sys.path.pop(0)
 
+ALX3_IOPORTS = """03e0-0cf7 : PCI Bus 0000:00
+  0a30-0a3f : pnp 00:02
+    0a35-0a36 : alx_it8617_probe
+"""
+
+
+def tctl(value):
+    return dict(driver="k10temp", channel="temp1", label="Tctl", mC=value)
+
 
 def fixture(count, i=1, **overrides):
     """Synthetic bank-zero sample with all sensor and profile bytes present."""
     high, low = divmod(count, 256)
     sample = dict(kind="synthetic", bios="F.21", board="HP Iris-A8", ssid="81B3",
-                  kernel="6.12.121+deb13-amd64", module=diag.VERSION,
-                  chip_id="0x8617", utc="2026-12-13T10:00:00+00:00")
+                  kernel="6.12.121+deb13-amd64", module=diag.MODULE_VERSION,
+                  chip_id="0x8617", utc="2026-12-13T10:00:00+00:00", hwmon=[tctl(43750)])
     sample["diagnostic"] = dict(
         context="consistent", bank_before=0, bank_after=0, marker_before=63, marker_after=63,
         profile_stable=True, curve_stable=True, started_ns=i * 10**9, ended_ns=i * 10**9 + 1,
@@ -173,7 +182,7 @@ fan5_try1=ab,cd,ab,cd,ab
             yield fixture(0x0FFF)
             raise KeyboardInterrupt
 
-        self.assertEqual(diag.write_rows(self.path, captures()), (1, "interrupted"))
+        self.assertEqual(diag.write_rows(self.path, captures()), (1, "interrupted", None))
         with (self.path / "series.csv").open(newline="", encoding="utf8") as file:
             self.assertEqual(next(csv.DictReader(file))["fan5_raw_count"], "4095")
         out = self.path / "report"
@@ -227,6 +236,168 @@ fan5_try1=ab,cd,ab,cd,ab
             self.assertTrue((path / file).is_file(), file)
         self.assertEqual(diag.main(["bundle", "--input", str(path)]), 0)
         self.assertEqual(diag.analyze(path)["jerome"]["status"], "partial_support")
+
+
+class ObservationSafetyTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.path = Path(work.name)
+        self.ioports = self.path / "ioports"
+        self.ioports.write_text(ALX3_IOPORTS, encoding="utf-8")
+        self.it87 = self.path / "it87"
+        self.enterContext(patch.multiple(diag, IOPORTS=self.ioports, IT87=self.it87))
+        self.enterContext(patch.object(diag.shutil, "which", return_value=None))
+        self.enterContext(patch.object(diag.time, "sleep"))
+
+    def live(self, *rows):
+        return SimpleNamespace(kernel="6.12.121+deb13-amd64", temps=[], capture=Mock(side_effect=rows))
+
+    def args(self, output):
+        return SimpleNamespace(output=self.path / output, duration=20, interval=5, phase="idle")
+
+    def test_alx3_hierarchy_with_confirmed_owner_and_zero_fan5(self):
+        row = fixture(0)
+        row["diagnostic"]["tach"]["2"] = fixture(0x0170)["diagnostic"]["tach"]["2"]
+        row["diagnostic"]["tach"]["3"] = fixture(0x013A)["diagnostic"]["tach"]["3"]
+        row = diag.snapshot(row)
+        check = diag.doctor(self.live(), row)
+        self.assertTrue(check["ready"])
+        self.assertEqual(check["module"], "0.4.0")
+        self.assertEqual(check["cli_version"], "0.4.1")
+        self.assertEqual(check["cpu_tctl_mC"], 43750)
+        self.assertEqual(check["port_owner"], dict(start="0x0a35", end="0x0a36", name="alx_it8617_probe"))
+        self.assertEqual([resource["name"] for resource in check["resource_parents"]],
+                         ["PCI Bus 0000:00", "pnp 00:02"])
+        self.assertEqual(check["conflicting_resources"], [])
+        self.assertEqual(check["resource_blockers"], [])
+        self.assertEqual(check["resource_warnings"], [])
+
+    def test_wrong_owner_and_conflicting_peer_still_block(self):
+        cases = (
+            (ALX3_IOPORTS.replace("alx_it8617_probe", "other_driver"), "other_driver"),
+            (ALX3_IOPORTS + "  0a36-0a37 : other_driver\n", "other_driver"),
+            (ALX3_IOPORTS.replace("pnp 00:02", "it87"), "it87"),
+        )
+        for contents, name in cases:
+            with self.subTest(contents=contents):
+                self.ioports.write_text(contents, encoding="utf-8")
+                check = diag.doctor(self.live(), fixture(0))
+                self.assertFalse(check["ready"])
+                self.assertIn("overlapping_firmware_or_driver_resource", check["resource_blockers"])
+                self.assertEqual([item["name"] for item in check["conflicting_resources"]], [name])
+
+    def test_name_outside_expected_range_does_not_confirm_owner(self):
+        self.ioports.write_text(ALX3_IOPORTS.replace("0a35-0a36", "0a38-0a39"), encoding="utf-8")
+        check = diag.doctor(self.live(), fixture(0))
+        self.assertFalse(check["ready"])
+        self.assertIsNone(check["port_owner"])
+        self.assertIn("port_owner_unconfirmed", check["resource_blockers"])
+
+    def test_unavailable_redacted_and_invalid_ioports_block(self):
+        self.ioports.unlink()
+        cases = (
+            (None, "ioports_read_failed"),
+            ("", "ioports_empty"),
+            ("0000-0000 : PCI Bus 0000:00\n  0000-0000 : alx_it8617_probe\n", "ioports_addresses_hidden"),
+            (ALX3_IOPORTS.replace("0a30-0a3f", "0a30-0a34"), "ioports_invalid_hierarchy"),
+        )
+        for contents, warning in cases:
+            with self.subTest(warning=warning):
+                if contents is not None:
+                    self.ioports.write_text(contents, encoding="utf-8")
+                check = diag.doctor(self.live(), fixture(0))
+                self.assertFalse(check["ready"])
+                self.assertIsNone(check["port_owner"])
+                self.assertEqual(check["resource_blockers"], ["ioports_unavailable"])
+                self.assertEqual(check["resource_warnings"], [warning])
+
+    def test_loaded_it87_blocks_even_with_alx_owner(self):
+        self.it87.mkdir()
+        check = diag.doctor(self.live(), fixture(0))
+        self.assertFalse(check["ready"])
+        self.assertTrue(check["port_owner_visible"])
+        self.assertIn("it87_loaded", check["resource_blockers"])
+
+    def test_hot_unavailable_or_ambiguous_tctl_blocks_doctor(self):
+        for sensors, reason in (([tctl(60000)], "cpu_tctl_limit_reached"),
+                                ([], "cpu_tctl_unavailable"),
+                                ([tctl(43000), tctl(None)], "cpu_tctl_ambiguous")):
+            with self.subTest(reason=reason):
+                check = diag.doctor(self.live(), dict(fixture(0), hwmon=sensors))
+                self.assertFalse(check["ready"])
+                self.assertIn(reason, check["blockers"])
+
+    def test_hwmon_file_disappearance_is_reported_as_lost_tctl(self):
+        device = self.path / "hwmon0"
+        device.mkdir()
+        (device / "name").write_text("k10temp\n", encoding="utf-8")
+        temp = device / "temp1_input"
+        temp.write_text("43750\n", encoding="utf-8")
+        live = diag.Live(self.path / "no-diagnostic", self.path, self.path)
+        self.assertEqual(diag.cpu_tctl(live.capture()), (43750, None))
+        temp.unlink()
+        self.assertEqual(diag.cpu_tctl(live.capture()), (None, "cpu_tctl_unavailable"))
+
+    def test_same_preflight_blocks_both_observation_commands(self):
+        cases = (
+            (self.ioports, fixture(0, bank_after=0x20), "hardware_context_unreliable"),
+            (self.ioports, dict(fixture(0), hwmon=[tctl(60000)]), "cpu_tctl_limit_reached"),
+            (self.ioports, dict(fixture(0), hwmon=[]), "cpu_tctl_unavailable"),
+            (self.path / "no-ioports", fixture(0), "ioports_unavailable"),
+        )
+        for ioports, row, reason in cases:
+            for full in (False, True):
+                with self.subTest(reason=reason, full=full):
+                    args = self.args(f"{reason}-{full}")
+                    live = self.live(row)
+                    with (patch.object(diag, "timed_samples") as capture,
+                          patch.object(diag, "IOPORTS", ioports)):
+                        self.assertEqual(diag.observation(args, live, full), 2)
+                    live.capture.assert_called_once()
+                    capture.assert_not_called()
+                    self.assertIn(reason, json.loads(diag.read_text(args.output / "doctor.json"))["blockers"])
+                    self.assertEqual(diag.input_meta(args.output)["status"], "blocked")
+                    self.assertFalse(list(diag.rows(args.output)))
+
+    def test_both_commands_stop_and_keep_trigger_sample(self):
+        cases = (
+            (dict(fixture(401, 2), hwmon=[tctl(60000)]), "cpu_tctl_limit_reached"),
+            (dict(fixture(402, 2), hwmon=[tctl(None)]), "cpu_tctl_unavailable"),
+            (fixture(403, 2, marker_after=0x38), "hardware_context_unreliable"),
+        )
+        for terminal, reason in cases:
+            for full in (False, True):
+                with self.subTest(reason=reason, full=full):
+                    args = self.args(f"{reason}-{full}")
+                    live = self.live(fixture(0))
+
+                    def samples():
+                        yield dict(fixture(400), hwmon=[tctl(59999)])
+                        yield terminal
+                        self.fail("Observation continued past the trigger sample")
+
+                    with patch.object(diag, "timed_samples", return_value=samples()):
+                        self.assertEqual(diag.observation(args, live, full), 2)
+                    live.capture.assert_called_once()
+                    meta = diag.input_meta(args.output)
+                    self.assertEqual((meta["status"], meta["stop_reason"]), ("stopped", reason))
+                    self.assertEqual(len(list(diag.rows(args.output))), 2)
+                    self.assertFalse((args.output / "final.json").exists())
+                    with (args.output / "series.csv").open(newline="", encoding="utf-8") as file:
+                        self.assertEqual([x["sample"] for x in csv.DictReader(file)], ["1", "2"])
+                    if full:
+                        with ZipFile(args.output / "IT8617E-followup.zip") as archive:
+                            self.assertEqual(json.loads(archive.read("experiment.json"))["stop_reason"], reason)
+
+    def test_final_snapshot_can_stop_collect_all(self):
+        args = self.args("final-hot")
+        live = self.live(fixture(0), dict(fixture(500, 3), hwmon=[tctl(60000)]))
+        with patch.object(diag, "timed_samples", return_value=iter([fixture(450, 2)])):
+            self.assertEqual(diag.observation(args, live, True), 2)
+        self.assertEqual(live.capture.call_count, 2)
+        self.assertEqual(diag.input_meta(args.output)["stop_reason"], "cpu_tctl_limit_reached")
+        self.assertTrue((args.output / "final.json").is_file())
 
 
 if __name__ == "__main__":

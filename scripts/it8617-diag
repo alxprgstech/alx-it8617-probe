@@ -22,7 +22,8 @@ import zipfile
 from observe import BASE, HWMON, CURVE_REGS, PROFILES, parse_snapshot
 
 
-VERSION = "0.4.0"
+CLI_VERSION = "0.4.1"
+MODULE_VERSION = "0.4.0"
 SCHEMA = 1
 FANS = (2, 3, 5)
 FAN_REGS = {2: (0x19, 0x0E), 3: (0x1A, 0x0F), 5: (0x83, 0x82)}
@@ -44,6 +45,14 @@ REFERENCES = ("optical", "external-tachometer", "independent-controller")
 HEADERS = ("CFAN", "SFAN", "SFAN2", "unknown")
 PROBE = BASE / "diagnostic"
 DMI = Path("/sys/class/dmi/id")
+IOPORTS = Path("/proc/ioports")
+IT87 = Path("/sys/module/it87")
+PORT_START, PORT_END = 0xA35, 0xA36
+PORT_OWNER = "alx_it8617_probe"
+TCTL_LIMIT_MC = 60000
+STOP_REASONS = ("cpu_tctl_limit_reached", "cpu_tctl_unavailable", "cpu_tctl_ambiguous",
+                "hardware_context_unreliable", "diagnostic_unavailable",
+                "module_incompatible", "preflight_blocked")
 EXTERNAL_TEMPS = {"k10temp", "coretemp"}
 LABELS = {"Tctl", "Tdie", "Tccd", "Package", "Core"}
 ERRORS = ("interface_missing", "permission_denied", "interface_io_error",
@@ -207,7 +216,9 @@ def sources(hwmon=HWMON):
                 label = "Tctl"
             if label and re.fullmatch(r"Tccd[1-9][0-9]?", label):
                 label = "Tccd"
-            yield driver, channel, one_of(label, LABELS), path
+            # Keep the device path selected at startup. A class symlink
+            # can be reused by an unrelated hwmon device after removal.
+            yield driver, channel, one_of(label, LABELS), path.resolve()
 
 
 class Live:
@@ -433,7 +444,9 @@ def historical_rows(path):
 
 def safe_meta(raw):
     return dict(schema=SCHEMA, phase=one_of(raw.get("phase"), PHASES, "unspecified"),
-                status=one_of(raw.get("status"), ("complete", "partial", "interrupted", "running", "blocked")),
+                status=one_of(raw.get("status"),
+                              ("complete", "partial", "interrupted", "running", "blocked", "stopped")),
+                stop_reason=one_of(raw.get("stop_reason"), STOP_REASONS),
                 duration_s=integer(raw.get("duration_s"), 86400),
                 interval_s=integer(raw.get("interval_s"), 3600),
                 utc=match_text(raw.get("utc"), r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|\+00:00)"))
@@ -528,6 +541,30 @@ def fingerprint(row):
     return row["kernel"], row["bios"], row["module"], row["source_sha256"]
 
 
+def cpu_tctl(row):
+    readings = [item["mC"] for item in row["hwmon"]
+                if item["driver"] == "k10temp" and item["label"] == "Tctl"]
+    if len(readings) > 1:
+        return None, "cpu_tctl_ambiguous"
+    value = readings[0] if readings else None
+    if value is None:
+        return None, "cpu_tctl_unavailable"
+    return value, "cpu_tctl_limit_reached" if value >= TCTL_LIMIT_MC else None
+
+
+def observation_blockers(row):
+    _, thermal = cpu_tctl(row)
+    if row["errors"]:
+        diagnostic = "diagnostic_unavailable"
+    elif row["module"] != MODULE_VERSION:
+        diagnostic = "module_incompatible"
+    elif row["diagnostic"]["context"] != "consistent":
+        diagnostic = "hardware_context_unreliable"
+    else:
+        diagnostic = None
+    return [reason for reason in (thermal, diagnostic) if reason]
+
+
 def metrics_for(row):
     diag = row["diagnostic"]
     values = {key: diag[key] for key in ("bank_before", "bank_after", "marker_before", "marker_after")}
@@ -537,9 +574,7 @@ def metrics_for(row):
     if diag["context"] in ("consistent", "legacy_unbracketed"):
         values.update({f"reg_{key}": val for key, val in (diag["curve"] | diag["registers"]).items()
                        if key not in row["pwm"] or row["pwm"][key]["status"] == "experimental"})
-    tctl = [item["mC"] for item in row["hwmon"] if item["driver"] == "k10temp"
-            and item["label"] == "Tctl" and item["mC"] is not None]
-    values["cpu_tctl_mC"] = tctl[0] if len(tctl) == 1 else None
+    values["cpu_tctl_mC"], _ = cpu_tctl(row)
     return values
 
 
@@ -672,6 +707,80 @@ def compare(first, second=None, profile=None):
                 specials=[lhs["specials"], rhs["specials"]], provenance=[lhs["provenance"], rhs["provenance"]])
 
 
+def parse_ioports(text):
+    entries, stack = [], []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"([ \t]*)([0-9a-fA-F]+)-([0-9a-fA-F]+)\s*:\s*(\S.*?)\s*", line)
+        if not match:
+            raise ValueError("Invalid resource row")
+        indent, start, end, name = match.groups()
+        depth = len(indent.expandtabs())
+        first, last = int(start, 16), int(end, 16)
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        if last < first or (depth and not stack):
+            raise ValueError("Invalid resource range or nesting")
+        if stack:
+            parent = entries[stack[-1][1]]
+            if not (parent["start"] <= first <= last <= parent["end"]):
+                raise ValueError("Resource outside its parent")
+        entry = dict(start=first, end=last, name=name, parents=tuple(i for _, i in stack))
+        stack.append((depth, len(entries)))
+        entries.append(entry)
+    return entries
+
+
+def port_diagnostics(path):
+    result = dict(ioports_status="unavailable", port_owner=None, port_owner_visible=False,
+                  resource_parents=[], conflicting_resources=[], resource_warnings=[],
+                  resource_blockers=[])
+    warnings = result["resource_warnings"]
+    blockers = result["resource_blockers"]
+    try:
+        entries = parse_ioports(path.read_text(encoding="utf-8"))
+    except OSError:
+        entries = []
+        warnings.append("ioports_read_failed")
+    except ValueError:
+        entries = []
+        warnings.append("ioports_invalid_hierarchy")
+    if not any(item["end"] for item in entries):
+        if not warnings:
+            warnings.append("ioports_addresses_hidden" if entries else "ioports_empty")
+        blockers.append("ioports_unavailable")
+        return result
+    result["ioports_status"] = "available"
+    overlap = {i for i, entry in enumerate(entries)
+               if entry["start"] <= PORT_END and entry["end"] >= PORT_START}
+    exact = {i for i in overlap if (entries[i]["start"], entries[i]["end"]) == (PORT_START, PORT_END)}
+    exact_parents = {parent for i in exact for parent in entries[i]["parents"]}
+    leaves = exact - exact_parents
+    owner = next(iter(leaves)) if len(leaves) == 1 else None
+    parents = set(entries[owner]["parents"]) if owner is not None else {
+        parent for i in overlap for parent in entries[i]["parents"]}
+    confirmed = owner is not None and entries[owner]["name"] == PORT_OWNER
+    if not confirmed:
+        blockers.append("port_owner_unconfirmed")
+    conflicts = {i for i in overlap - parents if not (confirmed and i == owner)}
+    # A loaded it87 is also checked independently. Its named port
+    # reservation remains blocking even if the tree nests our entry below it.
+    conflicts.update(i for i in parents if re.search(r"\bit87\b", entries[i]["name"], re.IGNORECASE))
+    if conflicts:
+        blockers.append("overlapping_firmware_or_driver_resource")
+
+    def public_entry(i):
+        entry = entries[i]
+        return dict(start=f"0x{entry['start']:04x}", end=f"0x{entry['end']:04x}", name=entry["name"])
+
+    result["port_owner"] = public_entry(owner) if owner is not None else None
+    result["port_owner_visible"] = confirmed
+    result["resource_parents"] = [public_entry(i) for i in sorted(parents)]
+    result["conflicting_resources"] = [public_entry(i) for i in sorted(conflicts)]
+    return result
+
+
 def doctor(live, row):
     efi = Path("/sys/firmware/efi")
     secure_boot = "unknown" if efi.is_dir() else "efi_unavailable"
@@ -687,30 +796,28 @@ def doctor(live, row):
             pass
     lock = maybe_text(Path("/sys/kernel/security/lockdown"))
     lockdown = re.search(r"\[(none|integrity|confidentiality)\]", lock or "")
-    owners = maybe_text(Path("/proc/ioports"))
-    conflict = []
-    for line in (owners or "").splitlines():
-        match = re.match(r"\s*([a-f0-9]+)-([a-f0-9]+) : (.+)", line)
-        if match and int(match[1], 16) <= 0xA36 and int(match[2], 16) >= 0xA35:
-            if re.search(r"\b(?:it87|pnp\w*|acpi|ec)\b", match[3], re.IGNORECASE):
-                conflict.append("overlapping_firmware_or_driver_resource")
-                break
-    it87 = Path("/sys/module/it87").is_dir()
-    if it87:
-        conflict.append("it87_loaded_check_ownership")
+    resources = port_diagnostics(IOPORTS)
+    conflict = resources["resource_blockers"]
+    if IT87.is_dir():
+        conflict.append("it87_loaded")
+    blockers = conflict + observation_blockers(row)
+    if not row["board"]:
+        blockers.append("unsupported_board")
+    tctl, _ = cpu_tctl(row)
     return dict(
         board=row["board"], ssid=row["ssid"], device_id_from_board=row["chip_id"],
-        bios=row["bios"], kernel=live.kernel, module=row["module"],
+        bios=row["bios"], kernel=live.kernel, module=row["module"], cli_version=CLI_VERSION,
         source_sha256=row["source_sha256"], secure_boot=secure_boot,
         lockdown=lockdown.group(1) if lockdown else "unavailable",
         hwm_ports="0xA35/0xA36", resource_conflict_indicators=conflict,
-        port_owner_visible=bool(owners and "alx_it8617_probe" in owners),
+        **resources,
         python=platform.python_version(), mokutil_available=bool(mokutil),
         sources=[dict(driver=driver, channel=channel, label=label)
                  for driver, channel, label, _ in live.temps],
         schema=SCHEMA if not row["errors"] else None, errors=row["errors"],
         diagnostic_readable=not row["errors"], context=row["diagnostic"]["context"],
-        ready=bool(row["board"] and not row["errors"] and row["module"] == VERSION and not conflict),
+        cpu_tctl_mC=tctl, cpu_tctl_limit_mC=TCTL_LIMIT_MC, warnings=row["warnings"],
+        blockers=blockers, ready=not blockers,
     )
 
 
@@ -743,9 +850,12 @@ def write_rows(path, captures):
                 count += 1
                 writer.writerow(dict(sample=count, **csv_fields(row)))
                 incomplete += sample_partial(row)
+                blockers = observation_blockers(row)
+                if blockers:
+                    return count, "stopped", blockers[0]
         except KeyboardInterrupt:
-            return count, "interrupted"
-    return count, "partial" if incomplete or not count else "complete"
+            return count, "interrupted", None
+    return count, "partial" if incomplete or not count else "complete", None
 
 
 def timed_samples(live, duration, interval):
@@ -808,6 +918,7 @@ def reports(analysis):
     n = analysis["samples"]
     condition = analysis["conditions"]
     state = condition["status"] or "imported"
+    stop_reason = condition["stop_reason"] or "—"
     header = j["physical_header"] or "undetermined"
     instances = analysis["specials"]
     tables = ["| Fan | Samples with stable raw | Min | Max | Median | Unique | Changes | 0x0000 | 0x0FFF | 0xFFFF | > 0x0FFF |",
@@ -839,7 +950,7 @@ def reports(analysis):
 
 HP Iris-A8, SSID 81B3, IT8617E 0x8617, HWM 0xA30. CFAN carries the CPU fan, SFAN is unoccupied and SFAN2 carries the HDD-zone fan, per the operator's board description.
 
-Run status **{state}**, condition **{condition['phase']}**, provenance **{provenance}**. Rows {n}, partial rows {analysis['partial_samples']}, read-error rows {analysis['error_samples']}, cached duplicates {analysis['cached_samples']}.
+Run status **{state}**, stop reason **{stop_reason}**, condition **{condition['phase']}**, provenance **{provenance}**. Rows {n}, partial rows {analysis['partial_samples']}, read-error rows {analysis['error_samples']}, cached duplicates {analysis['cached_samples']}.
 
 {no_evidence}
 
@@ -869,7 +980,7 @@ The driver selects individual indices and reads the data port. Each tach attempt
 """
     russian = f"""# IT8617E. Пассивное исследование HP Iris-A8
 
-Статус **{state}**, условия **{condition['phase']}**, происхождение **{provenance}**. Строк {n}, неполных {analysis['partial_samples']}, с ошибками {analysis['error_samples']}, повторов кеша {analysis['cached_samples']}.
+Статус **{state}**, причина остановки **{stop_reason}**, условия **{condition['phase']}**, происхождение **{provenance}**. Строк {n}, неполных {analysis['partial_samples']}, с ошибками {analysis['error_samples']}, повторов кеша {analysis['cached_samples']}.
 
 {ru}
 
@@ -1039,39 +1150,44 @@ def observation(args, live, full=False):
                     interval_s=args.interval, utc=utc())
         atomic_write(path / "experiment.json", json_text(safe_meta(meta)))
         metadata = {}
-        blocked = False
+        initial = live.capture()
+        check = doctor(live, initial)
+        atomic_write(path / "doctor.json", json_text(check))
+        atomic_write(path / "initial.json", json_text(initial))
+        blocked = not check["ready"]
         interrupted = False
-        if full:
-            initial = live.capture()
-            check = doctor(live, initial)
-            atomic_write(path / "doctor.json", json_text(check))
-            atomic_write(path / "initial.json", json_text(initial))
-            blocked = not check["ready"]
-            if not blocked:
-                try:
-                    time.sleep(args.interval)
-                except KeyboardInterrupt:
-                    interrupted = True
+        if not blocked:
+            try:
+                time.sleep(args.interval)
+            except KeyboardInterrupt:
+                interrupted = True
         captures = iter(()) if blocked or interrupted else timed_samples(live, args.duration, args.interval)
-        count, status = write_rows(path, captures)
-        if interrupted:
-            status = "interrupted"
-        if full and status != "interrupted" and not blocked:
+        count, status, reason = write_rows(path, captures)
+        if blocked:
+            status, reason = "blocked", "preflight_blocked"
+            metadata["blockers"] = check["blockers"]
+        elif interrupted:
+            status, reason = "interrupted", None
+        if full and status in ("complete", "partial"):
             try:
                 time.sleep(args.interval)
                 end = live.capture()
                 atomic_write(path / "final.json", json_text(end))
-                if sample_partial(initial) or sample_partial(end):
+                blockers = observation_blockers(end)
+                if blockers:
+                    status, reason = "stopped", blockers[0]
+                elif sample_partial(initial) or sample_partial(end):
                     status = "partial"
             except KeyboardInterrupt:
                 status = "interrupted"
-        meta["status"] = "blocked" if blocked else status
+        meta.update(status=status, stop_reason=reason)
         atomic_write(path / "experiment.json", json_text(safe_meta(meta)))
         if full:
             analysis = analyze(path)
             write_reports(path, path, analysis)
             metadata["archive"] = str(write_bundle(path, path / "IT8617E-followup.zip", analysis))
-        print(json_text(dict(directory=str(path), status=meta["status"], samples=count, **metadata)), end="")
+        print(json_text(dict(directory=str(path), status=status, stop_reason=reason,
+                             samples=count, **metadata)), end="")
         return 0 if meta["status"] == "complete" else 130 if meta["status"] == "interrupted" else 2
     finally:
         meta_file = path / "experiment.json"
@@ -1115,7 +1231,7 @@ def as_text(row):
 
 def parser():
     root = argparse.ArgumentParser(description=__doc__)
-    root.add_argument("--version", action="version", version=VERSION)
+    root.add_argument("--version", action="version", version=CLI_VERSION)
     sub = root.add_subparsers(dest="cmd", required=True)
     for cmd in ("doctor", "info", "status", "fans", "temperatures", "voltages", "pwm"):
         sub.add_parser(cmd)
